@@ -89,6 +89,7 @@ class _MyPlaylistState extends State<MyPlaylist> {
         height: size,
         fit: BoxFit.cover,
         cache: true,
+        cacheWidth: coverDecodeWidth(size),
         loadStateChanged: (state) {
           if (state.extendedImageLoadState == LoadState.loading) {
             return globalLoadingAnimeOfExtendedImage;

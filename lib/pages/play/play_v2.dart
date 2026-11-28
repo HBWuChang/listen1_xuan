@@ -339,6 +339,7 @@ Widget get playV2 => LayoutBuilder(
                                                   coverSize,
                                                   borderRadius:
                                                       coverBorderRadius,
+                                                  decodeSize: coverMaxSize,
                                                 ),
                                               ),
                                             );

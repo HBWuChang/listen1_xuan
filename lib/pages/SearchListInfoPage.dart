@@ -273,6 +273,7 @@ class _SearchlistinfoState extends State<Searchlistinfo>
                         height: 56,
                         fit: BoxFit.cover,
                         cache: true,
+                        cacheWidth: coverDecodeWidth(56),
                         loadStateChanged: (state) {
                           if (state.extendedImageLoadState ==
                               LoadState.failed) {
@@ -375,6 +376,7 @@ class _SearchlistinfoState extends State<Searchlistinfo>
                         height: 56,
                         fit: BoxFit.cover,
                         cache: true,
+                        cacheWidth: coverDecodeWidth(56),
                         loadStateChanged: (state) {
                           if (state.extendedImageLoadState ==
                               LoadState.failed) {

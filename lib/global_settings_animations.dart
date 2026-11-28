@@ -431,6 +431,15 @@ Widget get globalLoadingAnime => ExpressiveLoadingIndicator(
   semanticsValue: 'In progress',
 );
 
+/// 封面按显示尺寸解码：网络封面常为 500~1000px 原图，直接解码会让
+/// 列表页每张缩略图占用数 MB 位图内存。只给宽度以保持原始宽高比。
+int coverDecodeWidth(double logicalSize, {int max = 1024}) {
+  final views = ui.PlatformDispatcher.instance.views;
+  final dpr = views.isEmpty ? 1.0 : views.first.devicePixelRatio;
+  final px = (logicalSize * (dpr <= 0 ? 1.0 : dpr)).round();
+  return px.clamp(32, max);
+}
+
 Widget get globalLoadingAnimeOfExtendedImage =>
     Center(child: globalLoadingAnime);
 Widget? loadStateChanged(ExtendedImageState state) {

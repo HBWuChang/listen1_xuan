@@ -782,7 +782,8 @@ class CacheController extends GetxController {
     final List<String> files = [];
 
     try {
-      final filesAndDirs = Directory(tempPath).listSync();
+      // 不要在 Flutter UI isolate 上同步遍历缓存目录；缓存较大时会阻塞首帧和滚动。
+      final filesAndDirs = await Directory(tempPath).list().toList();
 
       for (final fileSystemEntity in filesAndDirs) {
         if (fileSystemEntity is File) {
@@ -845,12 +846,13 @@ class CacheController extends GetxController {
     final tempDir = await xuanGetdataDirectory();
     final tempPath = tempDir.path;
 
-    final filesanddirs = Directory(tempPath).listSync();
+    // 异步遍历目录，避免缓存文件较多时阻塞 UI isolate。
+    final filesAndDirs = await Directory(tempPath).list().toList();
     int totalSize = 0;
     List<String> jumpList = ['.json', '.apk', '.zip', '.log'];
     List<String> without = ['app.log'];
 
-    for (var file in filesanddirs) {
+    for (var file in filesAndDirs) {
       if (file is File && !without.contains(p.basename(file.path))) {
         bool jumpFlag = false;
         for (var jump in jumpList) {

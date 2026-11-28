@@ -198,20 +198,29 @@ Widget get _leftBar => Scaffold(
           final searchController = Get.find<XSearchController>();
           final searchSettings = Get.find<SettingsController>();
           bool useFocusNode = !searchController.showSearchArea.value;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            searchController.leftBarWidth.value = constraints.maxWidth;
-          });
+          if (searchController.leftBarWidth.value != constraints.maxWidth) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (context.mounted &&
+                  searchController.leftBarWidth.value != constraints.maxWidth) {
+                searchController.leftBarWidth.value = constraints.maxWidth;
+              }
+            });
+          }
           if (constraints.maxWidth > searchSettings.showSearchAreaWidth) {
             if (searchController.showSearchArea.value) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                searchController.showSearchArea.value = false;
+                if (context.mounted && searchController.showSearchArea.value) {
+                  searchController.showSearchArea.value = false;
+                }
               });
             }
           } else {
             if (!searchController.showSearchArea.value) {
               useFocusNode = false;
               WidgetsBinding.instance.addPostFrameCallback((_) {
-                searchController.showSearchArea.value = true;
+                if (context.mounted && !searchController.showSearchArea.value) {
+                  searchController.showSearchArea.value = true;
+                }
               });
             }
           }

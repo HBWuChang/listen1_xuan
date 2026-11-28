@@ -425,21 +425,11 @@ class PlayController extends GetxController
       }, time: Duration(milliseconds: 500));
     }
     // 监听 isplaying 状态
-    ever(isplaying, (playing) {
-      try {
-        if (playing) {
-          // 开始旋转
-          if (!playVPlayBtnProcessController.isAnimating) {
-            playVPlayBtnProcessController.repeat();
-          }
-        } else {
-          // 停止旋转
-          playVPlayBtnProcessController.stop();
-        }
-      } catch (e) {
-        logger.e("播放按钮旋转动画错误：$e");
-      }
-    });
+    // 旋转动画由控制器自身的 Ticker 驱动，不受 TickerMode 约束：
+    // 只要在转就会每个 vsync 都请求一帧。横屏/桌面布局根本不显示该按钮，
+    // 因此只在「竖屏 + 正在播放」时运行，其余情况停止以免空转渲染。
+    ever(isplaying, (_) => _syncPlayBtnRotation());
+    ever(globalHorizonRx, (_) => _syncPlayBtnRotation());
     ever(playButtonRotationCurve, (curveName) {
       try {
         playButtonRotationCurveValue = CurveUtils.getCurveByName(curveName);
@@ -485,7 +475,9 @@ class PlayController extends GetxController
       settingsController.settings[lastPositionUpdateTimeKey] = DateTime.now()
           .toUtc()
           .millisecondsSinceEpoch;
-    }, time: Duration(milliseconds: 2000));
+      // 每次写 settings 都会触发整份 settings 的 jsonEncode + 持久化，
+      // 播放期间 2s 一次会造成持续的磁盘写入；退出时 closeApp 仍会写入精确位置。
+    }, time: Duration(milliseconds: 5000));
 
     ///歌曲替换保存
     debounce(songReplaceSettings, (value) async {
@@ -1126,7 +1118,23 @@ class PlayController extends GetxController
       duration: Duration(
         milliseconds: settingsController.playVPlayBtnProcessControllerDuration,
       ),
-    )..repeat(); // 无限循环旋转
+    );
+    _syncPlayBtnRotation();
+  }
+
+  void _syncPlayBtnRotation() {
+    try {
+      final shouldRotate = isplaying.value && !globalHorizon;
+      if (shouldRotate) {
+        if (!playVPlayBtnProcessController.isAnimating) {
+          playVPlayBtnProcessController.repeat();
+        }
+      } else if (playVPlayBtnProcessController.isAnimating) {
+        playVPlayBtnProcessController.stop();
+      }
+    } catch (e) {
+      logger.e("播放按钮旋转动画错误：$e");
+    }
   }
 
   RxBool showPlayVInlineLyricOp = false.obs;

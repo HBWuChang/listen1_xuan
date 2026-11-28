@@ -289,6 +289,11 @@ Future<void> _main() async {
   await AppLogFile.instance.init();
   _installErrorLogging();
   AppLogFile.instance.write('I', '启动 ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
+  // 默认 ImageCache 上限为 100MB/1000 张；封面已按显示尺寸解码，
+  // 收紧上限可避免长时间浏览歌单后位图缓存持续占用内存。
+  PaintingBinding.instance.imageCache
+    ..maximumSize = 300
+    ..maximumSizeBytes = 64 << 20;
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       systemNavigationBarColor: Colors.transparent, // 设置导航栏背景色为透明
@@ -485,6 +490,7 @@ class MyHomePage extends StatefulWidget {
 RxBool _globalHorizon = false.obs;
 bool get globalHorizon => _globalHorizon.value;
 set globalHorizon(bool value) => _globalHorizon.value = value;
+RxBool get globalHorizonRx => _globalHorizon;
 
 HomeController get homeController => Get.find<HomeController>();
 
@@ -614,6 +620,7 @@ class _MyHomePageState extends State<MyHomePage>
       trayManager.removeListener(this);
       windowManager.removeListener(this);
     }
+    _windowBoundsSaveTimer?.cancel();
     _focusNode.dispose();
     _focusNode2.dispose();
     homeController.pageControllerHorizon?.dispose(); // 销毁 PageController
@@ -624,12 +631,16 @@ class _MyHomePageState extends State<MyHomePage>
 
   List<double> horPartPercentages =
       Get.find<SettingsController>().horPartPercentages;
+  bool _appLinkProcessed = false;
+
   @override
   Widget build(BuildContext main_context) {
-    // appLinks
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Get.find<Applinkscontroller>().processAppLink();
-    });
+    if (!_appLinkProcessed) {
+      _appLinkProcessed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Get.find<Applinkscontroller>().processAppLink();
+      });
+    }
     return Focus(
       autofocus: true,
       onKeyEvent: (FocusNode node, KeyEvent event) {
@@ -818,9 +829,20 @@ class _MyHomePageState extends State<MyHomePage>
     }
   }
 
+  Timer? _windowBoundsSaveTimer;
+
+  /// 拖动调整窗口时该回调每帧触发；合并为停止拖动后保存一次，
+  /// 避免每帧 getBounds + 写 settings + 触发整份 settings 序列化。
+  void _scheduleSaveWindowBounds() {
+    _windowBoundsSaveTimer?.cancel();
+    _windowBoundsSaveTimer = Timer(const Duration(milliseconds: 400), () {
+      Get.find<SettingsController>().saveWindowsSizeAndPosition();
+    });
+  }
+
   @override
   void onWindowResized() {
-    Get.find<SettingsController>().saveWindowsSizeAndPosition();
+    _scheduleSaveWindowBounds();
   }
 
   @override

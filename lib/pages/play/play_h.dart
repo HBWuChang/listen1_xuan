@@ -72,6 +72,7 @@ Widget playH() {
                 mediaItem.img_url ?? '',
                 fit: BoxFit.cover,
                 cache: true,
+                cacheWidth: coverDecodeWidth(50),
                 loadStateChanged: (state) {
                   if (state.extendedImageLoadState == LoadState.failed) {
                     return Icon(

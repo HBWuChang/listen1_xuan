@@ -1,8 +1,11 @@
 part of '../../play.dart';
 
 // 封面组件
-Widget buildCoverImage(double size, {double? borderRadius}) {
+/// [decodeSize] 必须是稳定值：size 在展开动画中逐帧变化，若直接用它算
+/// cacheWidth 会让 ImageProvider 的缓存键每帧不同，导致反复重新解码。
+Widget buildCoverImage(double size, {double? borderRadius, double? decodeSize}) {
   final radius = borderRadius ?? 8.0;
+  final decodeWidth = coverDecodeWidth(decodeSize ?? size);
   return GestureDetector(
     onTap: () => _openLyricPage(),
     child: Builder(builder: (context) => Obx(() {
@@ -22,6 +25,7 @@ Widget buildCoverImage(double size, {double? borderRadius}) {
               mediaItem!.img_url!,
               fit: BoxFit.cover,
               cache: true,
+              cacheWidth: decodeWidth,
               loadStateChanged: (state) {
                 if (state.extendedImageLoadState == LoadState.failed) {
                   return Icon(Icons.music_note, size: size);

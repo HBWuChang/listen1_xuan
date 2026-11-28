@@ -86,6 +86,7 @@ class PlaylistInfoPage extends StatelessWidget {
                                 height: 150,
                                 fit: BoxFit.cover,
                                 cache: true,
+                                cacheWidth: coverDecodeWidth(150),
                                 loadStateChanged: (state) {
                                   if (state.extendedImageLoadState ==
                                       LoadState.failed) {

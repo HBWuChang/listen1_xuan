@@ -201,68 +201,103 @@ class PlaylistPage extends GetView<PlaylistController> {
         );
       }
 
+      // 原实现是 SingleChildScrollView + Wrap：歌单再多也会一次性布局、绘制并
+      // 解码全部封面，翻页越多越卡、占用内存越高。按行拆成 ListView.builder
+      // 只构建可见行（每行 itemsPerRow 个，与原 Wrap 左对齐排版等价）。
+      final playlists = controller.playlists.toList();
+      final footer = Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+            // 下方的三种状态互斥：加载更多失败 / 加载中 / 可以继续加载。
+            if (controller.loadMoreFailed.value)
+              Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Column(
+                  children: [
+                    Text(
+                      '加载更多失败',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    8.sbh,
+                    SelectableText(
+                      controller.loadMoreError.value,
+                      textAlign: TextAlign.center,
+                    ),
+                    12.sbh,
+                    FilledButton.icon(
+                      onPressed: () => controller.loadMoreData(),
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('重试'),
+                    ),
+                  ],
+                ),
+              )
+            else if (controller.loadingMore.value)
+              const Padding(
+                padding: EdgeInsets.all(16.0),
+                child: CircularProgressIndicator(),
+              )
+            // 手动加载更多按钮
+            else if (controller.hasMore.value)
+              Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: ElevatedButton(
+                  onPressed: () => controller.loadMoreData(),
+                  child: const Text('加载更多'),
+                ),
+              )
+            // 没有更多数据的提示
+            else if (controller.playlists.isNotEmpty)
+              const Padding(
+                padding: EdgeInsets.all(16.0),
+                child: Text(
+                  '没有更多数据了',
+                  style: TextStyle(color: Colors.grey, fontSize: 14),
+                ),
+              ),
+        ],
+      );
+
       return PageScrollToTop(
         scrollController: controller.scrollController,
         builder: (context, pageScrollController, pageListController) =>
-            SingleChildScrollView(
+            LayoutBuilder(builder: (context, constraints) {
+          final layout = _playlistGridLayout(context, constraints.maxWidth);
+          final rowCount = (playlists.length / layout.itemsPerRow).ceil();
+          return ListView.builder(
               controller: pageScrollController,
-
-              child: Column(
-                children: [
-                  _buildPlaylistWrap(context),
-                  // 下方的三种状态互斥：加载更多失败 / 加载中 / 可以继续加载。
-                  if (controller.loadMoreFailed.value)
-                    Padding(
-                      padding: const EdgeInsets.all(16.0),
-                      child: Column(
-                        children: [
-                          Text(
-                            '加载更多失败',
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.error,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          8.sbh,
-                          SelectableText(
-                            controller.loadMoreError.value,
-                            textAlign: TextAlign.center,
-                          ),
-                          12.sbh,
-                          FilledButton.icon(
-                            onPressed: () => controller.loadMoreData(),
-                            icon: const Icon(Icons.refresh),
-                            label: const Text('重试'),
-                          ),
-                        ],
-                      ),
-                    )
-                  else if (controller.loadingMore.value)
-                    const Padding(
-                      padding: EdgeInsets.all(16.0),
-                      child: CircularProgressIndicator(),
-                    )
-                  // 手动加载更多按钮
-                  else if (controller.hasMore.value)
-                    Padding(
-                      padding: const EdgeInsets.all(16.0),
-                      child: ElevatedButton(
-                        onPressed: () => controller.loadMoreData(),
-                        child: const Text('加载更多'),
-                      ),
-                    )
-                  // 没有更多数据的提示
-                  else if (controller.playlists.isNotEmpty)
-                    const Padding(
-                      padding: EdgeInsets.all(16.0),
-                      child: Text(
-                        '没有更多数据了',
-                        style: TextStyle(color: Colors.grey, fontSize: 14),
-                      ),
-                    ),
-                ],
-              ),
-            ),
+              itemCount: rowCount + 1,
+              itemBuilder: (context, rowIndex) {
+                if (rowIndex == rowCount) return footer;
+                final start = rowIndex * layout.itemsPerRow;
+                final end = math.min(start + layout.itemsPerRow, playlists.length);
+                return Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    layout.padding / 2,
+                    0,
+                    layout.padding / 2,
+                    rowIndex == rowCount - 1 ? 0 : layout.itemSpacing,
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (var i = start; i < end; i++) ...[
+                        if (i != start) SizedBox(width: layout.itemSpacing),
+                        _buildPlaylistItem(
+                          context,
+                          playlists[i],
+                          layout.itemWidth,
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            );
+        }),
       );
     });
   }
@@ -270,43 +305,41 @@ class PlaylistPage extends GetView<PlaylistController> {
   /// 首屏加载失败：展示具体原因并提供重试。
   Widget _buildErrorView(BuildContext context) {
     return Center(
-      child: PageScrollToTop(
-        builder: (context, pageScrollController, pageListController) =>
-            SingleChildScrollView(
-              controller: pageScrollController,
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.error_outline,
-                    size: 48,
-                    color: Theme.of(context).colorScheme.error,
-                  ),
-                  12.sbh,
-                  const Text(
-                    '加载失败',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
-                  8.sbh,
-                  SelectableText(
-                    controller.loadError.value,
-                    textAlign: TextAlign.center,
-                  ),
-                  16.sbh,
-                  FilledButton.icon(
-                    onPressed: () => controller.loadData(),
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('重试'),
-                  ),
-                ],
-              ),
+      child: PageScrollToTop(builder: (context, pageScrollController, pageListController) => SingleChildScrollView(
+        controller: pageScrollController,
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.error_outline,
+              size: 48,
+              color: Theme.of(context).colorScheme.error,
             ),
-      ),
+            12.sbh,
+            const Text(
+              '加载失败',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            8.sbh,
+            SelectableText(
+              controller.loadError.value,
+              textAlign: TextAlign.center,
+            ),
+            16.sbh,
+            FilledButton.icon(
+              onPressed: () => controller.loadData(),
+              icon: const Icon(Icons.refresh),
+              label: const Text('重试'),
+            ),
+          ],
+        ),
+      )),
     );
   }
 
-  Widget _buildPlaylistWrap(BuildContext context) {
+  ({int itemsPerRow, double itemWidth, double padding, double itemSpacing})
+  _playlistGridLayout(BuildContext context, double viewportWidth) {
     // Calculate item width based on screen size
     final screenWidth = MediaQuery.of(context).size.width;
     final isLandscape = screenWidth > MediaQuery.of(context).size.height;
@@ -329,15 +362,20 @@ class PlaylistPage extends GetView<PlaylistController> {
       actualItemWidth = maxItemWidth;
     }
 
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: padding / 2),
-      child: Wrap(
-        spacing: itemSpacing,
-        runSpacing: itemSpacing,
-        children: controller.playlists.map((playlist) {
-          return _buildPlaylistItem(context, playlist, actualItemWidth);
-        }).toList(),
-      ),
+    // 尺寸沿用原逻辑（按屏幕宽度），每行个数则按实际视口宽度计算，
+    // 与原 Wrap 的自动换行结果一致（桌面端左侧栏会让视口窄于屏幕）。
+    final usableWidth = viewportWidth.isFinite
+        ? viewportWidth - padding
+        : availableWidth;
+    itemsPerRow =
+        ((usableWidth + itemSpacing) / (actualItemWidth + itemSpacing)).floor();
+    if (itemsPerRow < 1) itemsPerRow = 1;
+
+    return (
+      itemsPerRow: itemsPerRow,
+      itemWidth: actualItemWidth,
+      padding: padding,
+      itemSpacing: itemSpacing,
     );
   }
 
@@ -355,6 +393,7 @@ class PlaylistPage extends GetView<PlaylistController> {
                 playlist.info.cover_img_url ?? '',
                 fit: BoxFit.cover,
                 cache: true,
+                cacheWidth: coverDecodeWidth(itemWidth),
                 loadStateChanged: (ExtendedImageState state) {
                   if (state.extendedImageLoadState == LoadState.failed) {
                     return Center(
