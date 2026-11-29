@@ -169,14 +169,16 @@ class Provider extends GetxService {
     }
   }
 
-  /// 引导播放：处理歌曲替换、选择对应 provider 并回调解缓存/失败逻辑。
+  /// 引导播放：处理歌曲替换、选择 provider，并在网易云无权限时换源重试。
   void bootstrapTrack(Track track, {bool start = true}) {
+    final requestedTrack = track;
     Track? sTrack;
 
-    void successCallback(BootSuccessRes res, Track track) {
+    void successCallback(BootSuccessRes res, Track _) {
+      // 换源只替换实际音频 URL；缓存和播放队列仍使用用户请求的原曲 ID。
       _playController.bootstrapTrackSuccess(
         res,
-        track,
+        sTrack ?? requestedTrack,
         start: start,
         sTrack: sTrack,
       );
@@ -189,6 +191,7 @@ class Provider extends GetxService {
       sTrack = track;
       track = repTrack;
     }
+
     // 优先根据 track.id 的前缀定位 provider，失败时再回退到 track.source。
     BaseProvider? targetProvider;
     try {
@@ -199,7 +202,7 @@ class Provider extends GetxService {
     targetProvider ??= tryGetProviderByName(track.source ?? '');
     if (targetProvider == null) {
       _playController.bootstrapTrackFail(
-        track,
+        sTrack ?? track,
         start: start,
         error: Exception(
           'No provider found for track id: ${track.id}, source: ${track.source}',
@@ -207,15 +210,109 @@ class Provider extends GetxService {
       );
       return;
     }
+
+    final originalTrack = track;
     targetProvider.bootStrapTrack(
       track,
       successCallback,
-      (track, error) => _playController.bootstrapTrackFail(
-        sTrack ?? track,
-        start: start,
-        error: error,
-      ),
+      (failedTrack, error) async {
+        final replacement = await _findPlayableReplacement(
+          originalTrack,
+          targetProvider!,
+          error,
+        );
+        if (replacement != null) {
+          final resolvedSource = sTrack;
+          replacement.provider.bootStrapTrack(
+            replacement.track,
+            (res, _) => _playController.bootstrapTrackSuccess(
+              res,
+              resolvedSource ?? requestedTrack,
+              start: start,
+              sTrack: resolvedSource,
+            ),
+            (fallbackTrack, fallbackError) => _playController.bootstrapTrackFail(
+              resolvedSource ?? requestedTrack,
+              start: start,
+              error: fallbackError,
+            ),
+          );
+          return;
+        }
+        _playController.bootstrapTrackFail(
+          sTrack ?? failedTrack,
+          start: start,
+          error: error,
+        );
+      },
     );
+  }
+
+  bool _isNeteaseUnavailable(BaseProvider source, Object? error) {
+    if (source.name != 'netease') return false;
+    final text = error?.toString() ?? '';
+    return text.contains('code: -110') ||
+        text.contains('code=-110') ||
+        text.contains('网易云音乐未返回播放地址');
+  }
+
+  String _normaliseForMatch(String? value) {
+    return (value ?? '')
+        .toLowerCase()
+        .replaceAll(RegExp(r'\([^)]*\)|\[[^]]*\]|\{[^}]*\}'), '')
+        .replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]+'), '');
+  }
+
+  bool _sameSong(Track wanted, Track candidate) {
+    final wantedTitle = _normaliseForMatch(wanted.title);
+    final candidateTitle = _normaliseForMatch(candidate.title);
+    if (wantedTitle.isEmpty || candidateTitle.isEmpty) return false;
+    if (wantedTitle != candidateTitle &&
+        !wantedTitle.contains(candidateTitle) &&
+        !candidateTitle.contains(wantedTitle)) {
+      return false;
+    }
+    final wantedArtists = _normaliseForMatch(wanted.artist)
+        .split(RegExp(r'and|、|/|,'))
+        .where((v) => v.isNotEmpty)
+        .toList();
+    final candidateArtist = _normaliseForMatch(candidate.artist);
+    return (wantedArtists.isEmpty ||
+        wantedArtists.any(
+          (artist) => artist.length >= 2 && candidateArtist.contains(artist),
+        ));
+  }
+
+  Future<({BaseProvider provider, Track track})?> _findPlayableReplacement(
+    Track wanted,
+    BaseProvider source,
+    Object? error,
+  ) async {
+    if (!_isNeteaseUnavailable(source, error)) return null;
+    final alternatives = getAllSearchProviders()
+        .where((candidate) => candidate.name != source.name)
+        .where((candidate) => candidate.name == 'kugou' || candidate.name == 'qq')
+        .toList();
+    final keywords = [wanted.title, wanted.artist]
+        .whereType<String>()
+        .where((value) => value.trim().isNotEmpty)
+        .join(' ');
+    if (keywords.isEmpty) return null;
+
+    for (final candidate in alternatives) {
+      try {
+        final result = await candidate.searchSong(keywords, 1);
+        final candidates = result?.result.where((item) => _sameSong(wanted, item));
+        final match = candidates == null || candidates.isEmpty
+            ? null
+            : candidates.first;
+        if (match == null) continue;
+        return (provider: candidate, track: match);
+      } catch (searchError) {
+        debugPrint('换源搜索失败(${candidate.name}): $searchError');
+      }
+    }
+    return null;
   }
 
   PlayController get _playController => Get.find<PlayController>();

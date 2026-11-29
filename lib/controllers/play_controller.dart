@@ -593,6 +593,29 @@ class PlayController extends GetxController
   /// 把状态置为 playing 却不出声。
   bool pendingPlay = false;
 
+  // 本次播放会话中暂时不可用的歌曲。权限/版权失败不应在随机或循环模式中
+  // 立即再次尝试，否则会形成“失败→完成→失败”的高速循环。
+  final Map<String, DateTime> _unplayableUntil = {};
+  Timer? _failedTrackAdvanceTimer;
+
+  bool isTrackTemporarilyUnavailable(Track track) {
+    final until = _unplayableUntil[track.id];
+    if (until == null) return false;
+    if (until.isBefore(DateTime.now())) {
+      _unplayableUntil.remove(track.id);
+      return false;
+    }
+    return true;
+  }
+
+  void scheduleSkipAfterBootstrapFailure({required bool start}) {
+    // 将连续失败合并为一个受控的跳过动作；仍然跳过歌曲，但不再秒跳刷屏。
+    _failedTrackAdvanceTimer ??= Timer(const Duration(milliseconds: 350), () {
+      _failedTrackAdvanceTimer = null;
+      unawaited(onPlaybackCompleted(force_next: true, start: start));
+    });
+  }
+
   /// 系统媒体按键「播放」入口。
   /// 音频源已就绪则直接播放；否则记录意图并触发（重新）加载。
   Future<void> requestPlay() async {
@@ -676,6 +699,11 @@ class PlayController extends GetxController
       debugPrint(track.toJson().toString());
       debugPrint(tdir);
       if (tdir == "") {
+        // 本次会话中已确认不可播放的曲目直接跳过，避免循环/随机模式重新请求。
+        if (isTrackTemporarilyUnavailable(track)) {
+          scheduleSkipAfterBootstrapFailure(start: start);
+          return;
+        }
         // 无本地文件，引导播放
         bootStraping[track.id] = "";
         provider.bootstrapTrack(
@@ -788,11 +816,15 @@ class PlayController extends GetxController
     logger.e('引导播放失败: ${track.title}', error: error);
     debugPrint(track.toJson().toString());
     // {id: netrack_2084034562, title: Anytime Anywhere, artist: milet, artist_id: neartist_31464106, album: Anytime Anywhere, album_id: nealbum_175250775, source: netease, source_url: https://music.163.com/#/song?id=2084034562, img_url: https://p1.music.126.net/11p2mKi5CMKJvAS43ulraQ==/109951168930518368.jpg, sourceName: 网易, $$hashKey: object:2884, disabled: false, index: 365, playNow: true, bitrate: 320kbps, platform: netease, platformText: 网易}\
-    //去除引导状态
+    // 去除引导状态
     bootStraping.remove(track.id);
     pendingPlay = false;
-    showErrorSnackbar('播放失败', track.title);
-    // 若用户欲播放的曲目就是当前曲目，则触发播放完成逻辑
+    // 记录当前会话的失败曲目。仍会自动跳过，但延迟并合并跳过动作，
+    // 避免播放器完成事件与失败回调叠加造成高速连跳。
+    _unplayableUntil[track.id] =
+        DateTime.now().add(const Duration(minutes: 10));
+    showErrorSnackbar('播放失败，已跳过', track.title);
+    // 若用户欲播放的曲目就是当前曲目，则触发受控的跳过逻辑
     if (nowPlayingTrackId != track.id) {
       return;
     }
@@ -801,10 +833,9 @@ class PlayController extends GetxController
     while (connectivityResult == ConnectivityResult.none) {
       connectivityResult = await (Connectivity().checkConnectivity());
       debugPrint(connectivityResult.toString());
-      // 等待三秒
-      await Future.delayed(Duration(seconds: 3));
+      await Future.delayed(const Duration(seconds: 3));
     }
-    onPlaybackCompleted(force_next: true, start: start);
+    scheduleSkipAfterBootstrapFailure(start: start);
   }
 
   // final RxMap<int, AndroidEQBand> _bands = RxMap<int, AndroidEQBand>();
