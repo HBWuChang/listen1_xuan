@@ -7,6 +7,7 @@ import 'package:audio_session/audio_session.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:listen1_xuan/controllers/cache_controller.dart';
 import 'package:listen1_xuan/funcs.dart';
@@ -202,6 +203,94 @@ class PlayController extends GetxController
     }
   }
 
+
+  /// iOS 上是否已配置「换曲不重建音频输出」
+  bool _iosKeepAudioOutput = false;
+
+  Future<void> _configureIosKeepAudioOutput() async {
+    try {
+      final native = music_player.platform as NativePlayer;
+      await native.setProperty('gapless-audio', 'yes');
+      _iosKeepAudioOutput = true;
+    } catch (e) {
+      logger.e('配置 mpv gapless-audio 失败: $e');
+      _iosKeepAudioOutput = false;
+    }
+  }
+
+  /// 加载待播放音频。
+  /// [Player.open] 会先调用 `stop`，mpv 随之销毁并重建音频输出：
+  /// iOS 上这会导致 AVAudioSession 被 deactivate、类别被改成可混音，
+  /// 系统因此把 Now Playing 归属让给其它播放器（如 Apple Music）且不再收回。
+  /// 所以 iOS 上改用 mpv 的 `loadfile ... replace`，音频输出与会话都保持不动。
+  Future<void> _loadMediaForPlayback(
+    Media media, {
+    Map<String, String>? httpHeaders,
+  }) async {
+    if (!isIos || !_iosKeepAudioOutput) {
+      await music_player.open(media, play: false);
+      return;
+    }
+    final native = music_player.platform as NativePlayer;
+    // 保持暂停，后续由 play() 决定是否出声（与 open(play:false) 行为一致）
+    await native.setProperty('pause', 'yes');
+    final headers = httpHeaders;
+    if (headers != null && headers.isNotEmpty) {
+      final fields = headers.entries
+          .map((e) => '${e.key}: ${e.value}')
+          .join(',');
+      await native.setProperty('http-header-fields', fields);
+    }
+    await native.command(['loadfile', media.uri, 'replace']);
+  }
+
+  /// 换曲窗口内对外仍报告 playing，避免系统把 Now Playing 归属让给其它应用
+  bool _isInTrackSwitchWindow = false;
+  bool get isInTrackSwitchWindow => _isInTrackSwitchWindow;
+  Timer? _trackSwitchWindowTimer;
+
+  /// 原生会话守护开关：播放（含换曲窗口）期间开启，暂停后关闭。
+  /// iOS 上 mpv 换曲时会 deactivate 会话、并把类别改成可混音，
+  /// 两者都会让 MediaRemote 把 Now Playing 归属永久让给别的应用；
+  /// 由原生侧持续把会话压回「不混音的 playback 且保持 active」才能守住。
+  static const MethodChannel _iosSessionGuardChannel = MethodChannel(
+    'listen1_xuan/audio_session_guard',
+  );
+  bool _iosSessionGuardEnabled = false;
+
+  void _syncIosSessionGuard() {
+    if (!isIos) return;
+    final enabled = isplaying.value || _isInTrackSwitchWindow;
+    if (enabled == _iosSessionGuardEnabled) return;
+    _iosSessionGuardEnabled = enabled;
+    _iosSessionGuardChannel
+        .invokeMethod('setEnabled', {'enabled': enabled})
+        .catchError((Object e) {
+          logger.e('切换 iOS 音频会话守护失败: $e');
+          return null;
+        });
+  }
+
+  void _beginTrackSwitchWindow() {
+    _isInTrackSwitchWindow = true;
+    _syncIosSessionGuard();
+    _trackSwitchWindowTimer?.cancel();
+    // 兼底：异常情况下不能永远卡在播放态
+    _trackSwitchWindowTimer = Timer(const Duration(seconds: 5), () {
+      _isInTrackSwitchWindow = false;
+      _syncIosSessionGuard();
+    });
+  }
+
+  void _endTrackSwitchWindow() {
+    _trackSwitchWindowTimer?.cancel();
+    _isInTrackSwitchWindow = false;
+    _syncIosSessionGuard();
+  }
+
+  /// 用户主动暂停：立即结束换曲窗口，让 paused 正常上报给系统
+  void onUserPause() => _endTrackSwitchWindow();
+
   Future<void>? _audioSessionReady;
 
   /// 开始出声前先激活音频会话。
@@ -359,6 +448,13 @@ class PlayController extends GetxController
     music_player.stream.log.listen((log) => debugPrint('$log'));
     // 初始化音频会话（配置类别/注册系统事件监听）
     _audioSessionReady = _initAudioSession();
+    if (isIos) {
+      // iOS 上换曲不再让 media_kit 走 open()（内部先 stop()），
+      // mpv 因此不会销毁音频输出：音频会话不被 deactivate、类别也不被重置，
+      // 控制中心/锁屏的 Now Playing 归属才不会在换曲时丢给别的应用。
+      // gapless-audio=yes 让 mpv 在参数变化时也复用同一个音频输出。
+      unawaited(_configureIosKeepAudioOutput());
+    }
     // 初始化播放按钮旋转动画控制器
     playVPlayBtnProcessControllerInit();
     // androidEQEnabled =
@@ -386,6 +482,10 @@ class PlayController extends GetxController
     });
     music_player.stream.playing.listen((event) {
       isplaying.value = event;
+      if (event) {
+        _endTrackSwitchWindow();
+      }
+      _syncIosSessionGuard();
     });
     interval(isplaying, (callback) {
       broadcastWs();
@@ -665,6 +765,11 @@ class PlayController extends GetxController
       if (isByClick) {
         showInfoSnackbar('尝试播放：${track.title}', null);
       }
+      // 换曲期间 mpv 会先 stop 再 loadfile，中间必然出现一个短暂的 paused 态。
+      // 若把这个 paused 上报给系统，MediaRemote 会把「Active Now Playing App」
+      // 永久让给其它（已暂停的）播放器（如 Apple Music），
+      // 之后即使恢复播放也不会自动收回。所以换曲窗口内继续上报 playing。
+      if (start || pendingPlay) _beginTrackSwitchWindow();
       //若引导成功，但用户最终意图播放的不是该曲目，则返回
       //若意图播放的曲目已经在引导中，则返回
       if ((onBootstrapTrackSuccessCallback && nowPlayingTrackId != track.id) ||
@@ -698,7 +803,7 @@ class PlayController extends GetxController
           .getLocalCacheOnlineCacheItem(track.id);
       // 有缓存，直接播放
       Media media = Media(tdir, httpHeaders: httpHeaders);
-      await music_player.open(media, play: false);
+      await _loadMediaForPlayback(media, httpHeaders: httpHeaders);
       _loadedTrackId = track.id;
       currentPlayingOnlineCacheItem.value = cacheItem;
       if (!randommodetemplist.any((element) => element.id == track.id)) {

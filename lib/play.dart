@@ -541,6 +541,7 @@ Future<void> globalPlay() async {
 }
 
 Future<void> globalPause() async {
+  _playController.onUserPause();
   _playController.music_player.pause();
 }
 
@@ -954,6 +955,12 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
 
   PlaybackState _transformEvent(bool playing) {
     if (_music_player.state.playing) _sessionIdle = false;
+    // 换曲时 mpv 会先停后载，这里把短暂 paused 吞掉：
+    // 一旦把 paused 上报给系统，MediaRemote 会把 Now Playing 归属让给其它应用
+    // （如已暂停的 Apple Music），且恢复播放后也不会自动收回。
+    final playingForSystem =
+        _music_player.state.playing ||
+        _playController.isInTrackSwitchWindow;
     // 没有任何曲目时上报 idle：既不会激活会话，也会让已激活的会话被释放，
     // 避免控制中心出现点不动的占位卡片
     final noTrack = _playController.nowPlayingTrackRx.value == null;
@@ -973,7 +980,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
                 ? AudioProcessingState.completed
                 : AudioProcessingState.ready),
       updatePosition: _music_player.state.position,
-      playing: _music_player.state.playing,
+      playing: playingForSystem,
       bufferedPosition: _music_player.state.buffer,
       queueIndex: _currentQueueIndex,
     );
