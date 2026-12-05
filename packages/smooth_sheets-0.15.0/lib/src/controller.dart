@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 // TODO: Remove this import after the minimum sdk version is bumped to 3.35.0
@@ -77,6 +78,16 @@ class SheetController extends ChangeNotifier
   }) {
     assert(_client != null);
     return _client!.animateTo(to, duration: duration, curve: curve);
+  }
+
+  /// Starts a user drag driven by an external gesture recognizer.
+  ///
+  /// Feed vertical drag details to the returned handle and finish it with
+  /// [Drag.end] or [Drag.cancel]. Returns null before the sheet is laid out.
+  Drag? startDrag(DragStartDetails details, VoidCallback onCanceled) {
+    final client = _client;
+    if (client == null || !client.hasMetrics) return null;
+    return client.drag(details, onCanceled);
   }
 
   @override

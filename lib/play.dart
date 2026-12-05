@@ -41,6 +41,7 @@ import 'widgets/container_with_outer_shadow.dart';
 import 'package:media_kit/media_kit.dart' hide Track;
 import 'package:animated_digit/animated_digit.dart';
 import 'widgets/showVolumeSlider.dart';
+import 'pages/play/play_sheet_edge_drag.dart';
 
 part 'pages/play/play_v2.dart';
 part 'pages/play/play_h.dart';
@@ -453,16 +454,6 @@ Offset? position;
 
 class _PlayState extends State<Play> {
   @override
-  void initState() {
-    super.initState();
-  }
-
-  @override
-  void dispose() {
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     Widget ctx_bu = GetBuilder<AudioHandlerController>(
       builder: (controller) {
@@ -477,8 +468,14 @@ class _PlayState extends State<Play> {
             ),
           );
         } else {
-          Widget tW = widget.horizon ? playH().sbh(60) : playV2;
-          return tW;
+          if (widget.horizon) return playH().sbh(60);
+          final player = playV2;
+          return isIos
+              ? PlaySheetEdgeDrag(
+                  controller: _playController.sheetController,
+                  child: player,
+                )
+              : player;
         }
       },
     );
