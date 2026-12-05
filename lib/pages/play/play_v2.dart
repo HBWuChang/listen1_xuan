@@ -335,10 +335,14 @@ Widget get playV2 => LayoutBuilder(
                                               top: handleMinHeight,
                                               child: Opacity(
                                                 opacity: coverOpacity,
-                                                child: buildCoverImage(
-                                                  coverSize,
-                                                  borderRadius:
-                                                      coverBorderRadius,
+                                                child: Listener(
+                                                  onPointerDown:
+                                                      onMainPointerDown,
+                                                  child: buildCoverImage(
+                                                    coverSize,
+                                                    borderRadius:
+                                                        coverBorderRadius,
+                                                  ),
                                                 ),
                                               ),
                                             );
@@ -465,7 +469,10 @@ Widget get playV2 => LayoutBuilder(
                 visible: _playController.showPlayVInlineLyricVisible.value,
                 child: IgnorePointer(
                   ignoring: !_playController.showPlayVInlineLyricOp.value,
-                  child: SheetOffsetClip(type2: true, child: LyricVPage()),
+                  child: Listener(
+                    onPointerDown: onMainPointerDown,
+                    child: SheetOffsetClip(type2: true, child: LyricVPage()),
+                  ),
                 ),
               ),
             ),
