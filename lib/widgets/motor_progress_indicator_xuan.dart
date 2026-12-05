@@ -1,4 +1,6 @@
 import 'dart:math' as math;
+import 'dart:ui' show lerpDouble;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:motor/motor.dart';
@@ -22,10 +24,10 @@ class MotorCircularProgressIndicator extends xuan.ProgressIndicator {
     this.padding,
     this.year2023,
     this.motion = const CupertinoMotion.bouncy(
-      duration: Duration(milliseconds: 500),
+      duration: Duration(milliseconds: 666),
     ),
     this.morphMotion = const CupertinoMotion.smooth(
-      duration: Duration(milliseconds: 700),
+      duration: Duration(milliseconds: 721),
     ),
   });
 
@@ -73,33 +75,42 @@ class MotorCircularProgressIndicator extends xuan.ProgressIndicator {
       _MotorCircularProgressIndicatorState();
 }
 
+typedef _ProgressArc = ({
+  double start,
+  double sweep,
+  double spinnerWeight,
+  double opacity,
+});
+
+const double _twoPi = math.pi * 2.0;
+const double _epsilon = 0.001;
+const double _fullSweep = _twoPi - _epsilon;
+const double _startAngle = -math.pi / 2.0;
+
 class _MotorCircularProgressIndicatorState
     extends State<MotorCircularProgressIndicator>
     with TickerProviderStateMixin {
-  static const int _kIndeterminateCircularDuration = 1333 * 2222;
-  static const int _pathCount = _kIndeterminateCircularDuration ~/ 1333;
-  static const int _rotationCount = _kIndeterminateCircularDuration ~/ 2222;
+  /// One loop of the indeterminate arc: the stroke turns three times while it
+  /// stretches and shrinks twice. Both counts are whole numbers, so the arc
+  /// comes back to where it started without a seam at the wrap.
+  static const Duration _loopPeriod = Duration(milliseconds: 3200);
 
-  // Indeterminate Tweens
-  static final Animatable<double> _strokeHeadTween = CurveTween(
-    curve: const Interval(0.0, 0.5, curve: Curves.fastOutSlowIn),
-  ).chain(CurveTween(curve: const SawTooth(_pathCount)));
+  // A screen full of indicators only reads as one motion if each picks up the
+  // same moment instead of starting from zero.
+  static final Stopwatch _clock = Stopwatch()..start();
 
-  static final Animatable<double> _strokeTailTween = CurveTween(
-    curve: const Interval(0.5, 1.0, curve: Curves.fastOutSlowIn),
-  ).chain(CurveTween(curve: const SawTooth(_pathCount)));
+  late final AnimationController _loop;
 
-  static final Animatable<double> _offsetTween = CurveTween(
-    curve: const SawTooth(_pathCount),
-  );
+  static const double _minSweep = 0.1;
+  static const double _maxSweep = 0.62;
+  static const int _turns = 3;
+  static const int _stretches = 2;
+  static const double _headLead = 0.14;
 
-  static final Animatable<double> _rotationTween = CurveTween(
-    curve: const SawTooth(_rotationCount),
-  );
+  _ProgressArc? _lastPaintedArc;
+  _ProgressArc? _morphFrom;
+  double _morphAngleOffset = 0.0;
 
-  late SequenceMotionController<int, double> _indeterminateController;
-
-  // Motor package property
   late final SingleMotionController _valueMotionController;
   late final SingleMotionController _morphMotionController;
 
@@ -112,38 +123,23 @@ class _MotorCircularProgressIndicatorState
       vsync: this,
     );
 
-    // Used to morph between determinate (0.0) and indeterminate (1.0) states
     _morphMotionController = SingleMotionController(
-      initialValue: widget.value == null ? 1.0 : 0.0,
+      initialValue: 1.0,
       motion: widget.morphMotion ?? const CupertinoMotion.smooth(),
       vsync: this,
     );
 
-    _indeterminateController = SequenceMotionController<int, double>(
-      initialValue: 0.0,
-      motion: Motion.linear(
-        const Duration(milliseconds: _kIndeterminateCircularDuration),
-      ),
-      converter: const SingleMotionConverter(),
+    _loop = AnimationController(
       vsync: this,
+      duration: _loopPeriod,
+      value:
+          _clock.elapsedMicroseconds %
+          _loopPeriod.inMicroseconds /
+          _loopPeriod.inMicroseconds,
     );
 
     if (widget.value == null) {
-      _startIndeterminate();
-    }
-  }
-
-  void _startIndeterminate() {
-    if (!_indeterminateController.isPlayingSequence) {
-      _indeterminateController.playSequence(
-        MotionSequence.steps<double>(
-          [0.0, 1.0],
-          motion: Motion.linear(
-            const Duration(milliseconds: _kIndeterminateCircularDuration),
-          ),
-          loop: LoopMode.loop,
-        ),
-      );
+      _loop.repeat();
     }
   }
 
@@ -161,25 +157,84 @@ class _MotorCircularProgressIndicatorState
           widget.morphMotion ?? const CupertinoMotion.smooth();
     }
 
-    if (widget.value != null && oldWidget.value == null) {
-      // Indeterminate to Determinate
-      _morphMotionController.animateTo(0.0); // Morph back to determinate
-      _valueMotionController.animateTo(widget.value!); // Spring to exact value
-      _indeterminateController.stop();
-    } else if (widget.value == null && oldWidget.value != null) {
-      // Determinate to Indeterminate
-      _morphMotionController.animateTo(1.0); // Morph to indeterminate
-      // Start spinning
-      _startIndeterminate();
-    } else if (widget.value != null && widget.value != oldWidget.value) {
-      // Value to Value
-      _valueMotionController.animateTo(widget.value!);
+    final value = widget.value;
+    if ((value == null) != (oldWidget.value == null)) {
+      final still = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+      // Capture what was actually drawn, including a partially completed morph.
+      final from = _lastPaintedArc ?? _currentArc(still);
+      _morphFrom = from;
+      if (value == null) {
+        _loop.repeat();
+      } else {
+        _loop.stop();
+      }
+
+      final target = _targetArc(still);
+      // Anchor the offset once so the spinner can cross its loop boundary
+      // during the morph without changing which way the arc turns.
+      _morphAngleOffset =
+          (from.start - target.start + math.pi) % _twoPi - math.pi;
+      _morphMotionController.animateTo(1.0, from: 0.0, withVelocity: 0.0);
     }
+
+    if (value != null && value != oldWidget.value) {
+      _valueMotionController.animateTo(value);
+    }
+  }
+
+  _ProgressArc _targetArc(bool still) {
+    final value = widget.value;
+    if (value != null) {
+      final progress = _valueMotionController.isAnimating
+          ? _valueMotionController.value
+          : value;
+      return (
+        start: _startAngle,
+        sweep: clampDouble(progress, 0.0, 1.0) * _fullSweep,
+        spinnerWeight: 0.0,
+        opacity: 1.0,
+      );
+    }
+
+    final phase = _loop.value;
+    final stretch = 0.5 - 0.5 * math.cos(phase * _stretches * _twoPi);
+    return (
+      start: still
+          ? _startAngle
+          : (phase * _turns + _headLead * stretch) * _twoPi,
+      sweep: still
+          ? _fullSweep
+          : (_minSweep + (_maxSweep - _minSweep) * stretch) * _twoPi,
+      spinnerWeight: 1.0,
+      opacity: still ? 0.3 + 0.5 * stretch : 1.0,
+    );
+  }
+
+  _ProgressArc _currentArc(bool still) {
+    final target = _targetArc(still);
+    final from = _morphFrom;
+    final progress = clampDouble(_morphMotionController.value, 0.0, 1.0);
+    if (from == null ||
+        !_morphMotionController.isAnimating ||
+        progress == 1.0) {
+      return target;
+    }
+
+    return (
+      start: target.start + _morphAngleOffset * (1.0 - progress),
+      sweep: lerpDouble(from.sweep, target.sweep, progress)!,
+      spinnerWeight: lerpDouble(
+        from.spinnerWeight,
+        target.spinnerWeight,
+        progress,
+      )!,
+      opacity: lerpDouble(from.opacity, target.opacity, progress)!,
+    );
   }
 
   @override
   void dispose() {
-    _indeterminateController.dispose();
+    _loop.dispose();
     _valueMotionController.dispose();
     _morphMotionController.dispose();
     super.dispose();
@@ -209,67 +264,35 @@ class _MotorCircularProgressIndicatorState
         indicatorTheme.circularTrackPadding ??
         EdgeInsets.zero;
 
+    final Color valueColor =
+        widget.valueColor?.value ??
+        widget.color ??
+        indicatorTheme.color ??
+        Theme.of(context).colorScheme.primary;
+
+    // The painter repaints itself off the animations, so the tree here only
+    // rebuilds when the configuration changes, not once per frame.
     Widget result = ConstrainedBox(
       constraints: constraints,
-      child: AnimatedBuilder(
-        animation: Listenable.merge([
-          _indeterminateController,
-          _valueMotionController,
-          _morphMotionController,
-        ]),
-        builder: (context, child) {
-          final morph = _morphMotionController.value; // 0.0=det, 1.0=indet
-          final detValue = _valueMotionController.value;
-
-          // Indeterminate calculations
-          final headValue = _strokeHeadTween.evaluate(_indeterminateController);
-          final tailValue = _strokeTailTween.evaluate(_indeterminateController);
-          final offsetValue = _offsetTween.evaluate(_indeterminateController);
-          final rotationValue = _rotationTween.evaluate(
-            _indeterminateController,
-          );
-
-          final arcSweepIndet = math.max(
-            headValue * 3 / 2 * math.pi - tailValue * 3 / 2 * math.pi,
-            0.001,
-          );
-          final arcStartIndet =
-              (-math.pi / 2.0) +
-              tailValue * 3 / 2 * math.pi +
-              rotationValue * math.pi * 2.0 +
-              offsetValue * 0.5 * math.pi;
-
-          // Determinate calculations
-          final arcSweepDet =
-              clampDouble(detValue, 0.0, 1.0) * (math.pi * 2.0 - 0.001);
-          final arcStartDet = -math.pi / 2.0;
-
-          // Morph between the two
-          final arcSweep = arcSweepDet * (1 - morph) + arcSweepIndet * morph;
-          final arcStart = arcStartDet * (1 - morph) + arcStartIndet * morph;
-
-          final isEffectivelyNull = (widget.value == null && morph > 0.99);
-
-          return CustomPaint(
-            painter: _MotorCircularProgressIndicatorPainter(
-              trackColor: trackColor,
-              valueColor:
-                  widget.valueColor?.value ??
-                  widget.color ??
-                  indicatorTheme.color ??
-                  Theme.of(context).colorScheme.primary,
-              value: isEffectivelyNull
-                  ? null
-                  : detValue, // Fallback to handle full indeterminate appearance
-              arcStart: arcStart,
-              arcSweep: arcSweep,
-              strokeWidth: strokeWidth,
-              strokeAlign: strokeAlign,
-              strokeCap: strokeCap,
-              trackGap: trackGap * (1 - morph),
-            ),
-          );
-        },
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _MotorCircularProgressIndicatorPainter(
+            repaint: Listenable.merge([
+              _loop,
+              _valueMotionController,
+              _morphMotionController,
+            ]),
+            readArc: _currentArc,
+            onPaint: (arc) => _lastPaintedArc = arc,
+            trackColor: trackColor,
+            valueColor: valueColor,
+            strokeWidth: strokeWidth,
+            strokeAlign: strokeAlign,
+            strokeCap: strokeCap,
+            trackGap: trackGap,
+            still: MediaQuery.maybeDisableAnimationsOf(context) ?? false,
+          ),
+        ),
       ),
     );
 
@@ -288,108 +311,106 @@ class _MotorCircularProgressIndicatorState
 
 class _MotorCircularProgressIndicatorPainter extends CustomPainter {
   _MotorCircularProgressIndicatorPainter({
-    this.trackColor,
+    required Listenable repaint,
+    required this.readArc,
+    required this.onPaint,
     required this.valueColor,
-    required this.value,
-    required this.arcStart,
-    required this.arcSweep,
+    this.trackColor,
     required this.strokeWidth,
     required this.strokeAlign,
     this.strokeCap,
     this.trackGap,
-  });
+    this.still = false,
+  }) : super(repaint: repaint);
 
+  final _ProgressArc Function(bool still) readArc;
+  final ValueChanged<_ProgressArc> onPaint;
   final Color? trackColor;
   final Color valueColor;
-  final double? value;
-  final double arcStart;
-  final double arcSweep;
   final double strokeWidth;
   final double strokeAlign;
   final StrokeCap? strokeCap;
   final double? trackGap;
 
-  static const double _twoPi = math.pi * 2.0;
-  static const double _epsilon = .001;
-  static const double _sweep = _twoPi - _epsilon;
+  /// The platform asked for reduced motion: breathe in place instead of turning.
+  final bool still;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final Paint paint = Paint()
-      ..color = valueColor
-      ..strokeWidth = strokeWidth
-      ..style = PaintingStyle.stroke;
-
     final double strokeOffset = strokeWidth / 2 * -strokeAlign;
     final Offset arcBaseOffset = Offset(strokeOffset, strokeOffset);
     final Size arcActualSize = Size(
       size.width - strokeOffset * 2,
       size.height - strokeOffset * 2,
     );
-    final bool hasGap = trackGap != null && trackGap! > 0;
+    final Rect arcRect = arcBaseOffset & arcActualSize;
+
+    final arc = readArc(still);
+    onPaint(arc);
 
     if (trackColor != null) {
-      final Paint backgroundPaint = Paint()
+      final backgroundPaint = Paint()
         ..color = trackColor!
         ..strokeWidth = strokeWidth
         ..strokeCap = strokeCap ?? StrokeCap.round
         ..style = PaintingStyle.stroke;
 
-      if (hasGap && value != null && value! > _epsilon) {
-        final double arcRadius = arcActualSize.shortestSide / 2;
-        final double strokeRadius = strokeWidth / arcRadius;
-        final double gapRadius = trackGap! / arcRadius;
-        final double startGap = strokeRadius + gapRadius;
-        final double endGap = value! < _epsilon ? startGap : startGap * 2;
-        final double startSweep = (-math.pi / 2.0) + startGap;
-        final double endSweep = math.max(
+      final radius = arcActualSize.shortestSide / 2;
+      final trackSweep = arc.sweep * (1.0 - arc.spinnerWeight);
+      final gap = trackGap ?? 0.0;
+      if (gap > 0 && radius > 0 && trackSweep > _epsilon) {
+        final gapAngle =
+            (strokeWidth + gap) / radius * (1.0 - arc.spinnerWeight);
+        final remainingSweep = math.max(
           0.0,
-          _twoPi - clampDouble(value!, 0.0, 1.0) * _twoPi - endGap,
+          _twoPi - trackSweep - gapAngle * 2,
         );
-        canvas.save();
-        canvas.scale(-1, 1);
-        canvas.translate(-size.width, 0);
         canvas.drawArc(
-          arcBaseOffset & arcActualSize,
-          startSweep,
-          endSweep,
+          arcRect,
+          arc.start + trackSweep + gapAngle,
+          remainingSweep,
           false,
           backgroundPaint,
         );
-        canvas.restore();
       } else {
-        canvas.drawArc(
-          arcBaseOffset & arcActualSize,
-          0,
-          _sweep,
-          false,
-          backgroundPaint,
-        );
+        canvas.drawArc(arcRect, 0, _fullSweep, false, backgroundPaint);
       }
     }
 
-    if (value == null && strokeCap == null) {
-      paint.strokeCap = StrokeCap.square;
-    } else {
-      paint.strokeCap = strokeCap ?? StrokeCap.butt;
-    }
+    final paint = Paint()
+      ..color = valueColor.withValues(alpha: valueColor.a * arc.opacity)
+      ..strokeWidth = strokeWidth
+      ..strokeCap =
+          strokeCap ??
+          (arc.spinnerWeight == 1.0 ? StrokeCap.round : StrokeCap.butt)
+      ..style = PaintingStyle.stroke;
 
-    canvas.drawArc(
-      arcBaseOffset & arcActualSize,
-      arcStart,
-      arcSweep,
-      false,
-      paint,
-    );
+    canvas.drawArc(arcRect, arc.start, arc.sweep, false, paint);
+
+    // Let the default round caps shrink with the spinner during a morph.
+    if (strokeCap == null &&
+        arc.spinnerWeight > 0.0 &&
+        arc.spinnerWeight < 1.0) {
+      final capRadius = strokeWidth * arc.spinnerWeight / 2;
+      paint.style = PaintingStyle.fill;
+      for (final angle in [arc.start, arc.start + arc.sweep]) {
+        final center =
+            arcRect.center +
+            Offset(
+              math.cos(angle) * arcRect.width / 2,
+              math.sin(angle) * arcRect.height / 2,
+            );
+        canvas.drawCircle(center, capRadius, paint);
+      }
+    }
   }
 
   @override
   bool shouldRepaint(_MotorCircularProgressIndicatorPainter oldPainter) {
-    return oldPainter.trackColor != trackColor ||
+    return oldPainter.readArc != readArc ||
+        oldPainter.still != still ||
+        oldPainter.trackColor != trackColor ||
         oldPainter.valueColor != valueColor ||
-        oldPainter.value != value ||
-        oldPainter.arcStart != arcStart ||
-        oldPainter.arcSweep != arcSweep ||
         oldPainter.strokeWidth != strokeWidth ||
         oldPainter.strokeAlign != strokeAlign ||
         oldPainter.strokeCap != strokeCap ||

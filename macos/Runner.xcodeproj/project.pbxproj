@@ -241,6 +241,7 @@
 				3399D490228B24CF009A79C7 /* ShellScript */,
 				5A38ABEF3D36B50D516BA548 /* [CP] Embed Pods Frameworks */,
 				A17F6B2C2C4A4D4DAF430001 /* Sign FFmpeg Frameworks */,
+				C14BC0D382B7CA686EBFE639 /* [CP] Copy Pods Resources */,
 			);
 			buildRules = (
 			);
@@ -400,26 +401,6 @@
 			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-frameworks.sh\"\n";
 			showEnvVarsInLog = 0;
 		};
-		A17F6B2C2C4A4D4DAF430001 /* Sign FFmpeg Frameworks */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Sign FFmpeg Frameworks";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "if [ \"${CODE_SIGNING_ALLOWED:-YES}\" = \"NO\" ]; then\n  exit 0\nfi\n\nidentity=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\"\nframeworks_dir=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\n\nfor name in ffmpegkit libavcodec libavdevice libavfilter libavformat libavutil libswresample libswscale; do\n  framework=\"${frameworks_dir}/${name}.framework\"\n  if [ -d \"${framework}\" ]; then\n    /usr/bin/find \"${framework}\" -name '._*' -delete\n    /usr/bin/codesign --force --sign \"${identity}\" --preserve-metadata=identifier,entitlements \"${framework}\"\n  fi\ndone\n";
-			showEnvVarsInLog = 0;
-		};
 		67778BF34CC16DB4CE211E03 /* [CP] Check Pods Manifest.lock */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -440,6 +421,43 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "diff \"${PODS_PODFILE_DIR_PATH}/Podfile.lock\" \"${PODS_ROOT}/Manifest.lock\" > /dev/null\nif [ $? != 0 ] ; then\n    # print error to STDERR\n    echo \"error: The sandbox is not in sync with the Podfile.lock. Run 'pod install' or update your CocoaPods installation.\" >&2\n    exit 1\nfi\n# This output is used by Xcode 'outputs' to avoid re-running this script phase.\necho \"SUCCESS\" > \"${SCRIPT_OUTPUT_FILE_0}\"\n";
+			showEnvVarsInLog = 0;
+		};
+		A17F6B2C2C4A4D4DAF430001 /* Sign FFmpeg Frameworks */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Sign FFmpeg Frameworks";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ \"${CODE_SIGNING_ALLOWED:-YES}\" = \"NO\" ]; then\n  exit 0\nfi\n\nidentity=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\"\nframeworks_dir=\"${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}\"\n\nfor name in ffmpegkit libavcodec libavdevice libavfilter libavformat libavutil libswresample libswscale; do\n  framework=\"${frameworks_dir}/${name}.framework\"\n  if [ -d \"${framework}\" ]; then\n    /usr/bin/find \"${framework}\" -name '._*' -delete\n    /usr/bin/codesign --force --sign \"${identity}\" --preserve-metadata=identifier,entitlements \"${framework}\"\n  fi\ndone\n";
+			showEnvVarsInLog = 0;
+		};
+		C14BC0D382B7CA686EBFE639 /* [CP] Copy Pods Resources */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+				"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-resources-${CONFIGURATION}-input-files.xcfilelist",
+			);
+			name = "[CP] Copy Pods Resources";
+			outputFileListPaths = (
+				"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-resources-${CONFIGURATION}-output-files.xcfilelist",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"${PODS_ROOT}/Target Support Files/Pods-Runner/Pods-Runner-resources.sh\"\n";
 			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */
