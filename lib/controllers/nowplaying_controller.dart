@@ -9,7 +9,6 @@ import 'myPlaylist_controller.dart';
 import 'package:listen1_xuan/models/Track.dart';
 
 class NowPlayingPageController extends GetxController {
-  var showScrollButton = false.obs;
   var searchQuery = ''.obs;
   var isSearching = false.obs;
   FocusNode searchFocusNode = FocusNode();
@@ -67,6 +66,7 @@ class NowPlayingPageController extends GetxController {
   }
 
   void removeTrackFromList(Track track) {
+    if (track.id == currentTrackId) return;
     final currentList = playController.current_playing;
     currentList.removeWhere((t) => t.id == track.id);
     playController.set_current_playing(currentList);
@@ -97,16 +97,6 @@ class NowPlayingPageController extends GetxController {
   // 获取歌单列表
   List<PlayList> get playlists =>
       playlistController.playerlists.values.toList();
-
-  // 检查是否有当前播放歌曲
-  bool get hasCurrentTrack =>
-      currentPlayingList.any((track) => track.id == currentTrackId);
-
-  // 检查是否应该显示浮动按钮
-  bool get shouldShowFloatingButton =>
-      hasCurrentTrack &&
-      currentPlayingList.isNotEmpty &&
-      showScrollButton.value;
 
   // 搜索相关方法
   void toggleSearch() {

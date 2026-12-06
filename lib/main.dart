@@ -35,6 +35,7 @@ import 'examples/websocket_client_example.dart';
 import 'packages/circular_theme_reveal/src/circular_theme_reveal_overlay.dart';
 import 'pages/download_page.dart';
 import 'pages/nowPlaying_page.dart';
+import 'pages/now_playing_gesture_hint.dart' show queueHintRootObserver;
 import 'pages/settings/settings_readme.dart';
 import 'pages/settings/settings_tips_page.dart';
 import 'pages/feedback/feedback_routes.dart';
@@ -401,6 +402,7 @@ class MyApp extends StatelessWidget {
               );
             },
             navigatorKey: navigatorKey,
+            navigatorObservers: [queueHintRootObserver],
             theme: theme.copyWith(
               pageTransitionsTheme: imageToolboxPageTransitionsTheme,
             ),

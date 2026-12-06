@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -11,6 +12,7 @@ import 'package:listen1_xuan/widgets/ext/ext_widget.dart';
 import 'package:super_sliver_list/super_sliver_list.dart';
 import 'package:animated_reorderable_list/animated_reorderable_list.dart';
 import '../bodys.dart';
+import 'now_playing_gesture_hint.dart';
 import '../controllers/play_controller.dart';
 import '../controllers/nowplaying_controller.dart';
 import 'package:listen1_xuan/global_settings_animations.dart'
@@ -45,6 +47,11 @@ const int _kRowActionsFlipIntervalMs = 100;
 String _displayTextOf(Track track) =>
     '${track.title ?? '未知歌曲'} · ${track.artist ?? '未知艺术家'}';
 
+bool get _mobileQueueGestures =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS);
+
 class NowPlayingPage extends StatefulWidget {
   @override
   _NowPlayingPageState createState() => _NowPlayingPageState();
@@ -61,7 +68,10 @@ class _NowPlayingPageState extends State<NowPlayingPage>
   /// 当前播放曲目 id：单独广播给列表行，切歌时只重建状态真正变化的那一两行，
   /// 而不是让整个 `Obx`（含整份列表 widget）重建。
   late final ValueNotifier<String> _currentTrackId;
-  Worker? _currentTrackIdWorker;
+  Worker? _currentTrackWorker;
+  int _currentTrackIndex = -1;
+  final _showScrollButton = false.obs;
+  bool _scrollButtonUpdateScheduled = false;
 
   /// 页面级唯一的标题浮层，替代“每行一个 [Tooltip]”。
   OverlayEntry? _titleTipEntry;
@@ -83,11 +93,13 @@ class _NowPlayingPageState extends State<NowPlayingPage>
   final ValueNotifier<bool> _rowActionsExpanded = ValueNotifier<bool>(true);
 
   /// 淡入用，所有行共享同一个动画（行内只是 FadeTransition，不会逐帧 rebuild）。
-  late final AnimationController _rowActionsFade = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 180),
-    value: 1,
-  );
+  late final AnimationController? _rowActionsFade = _mobileQueueGestures
+      ? null
+      : AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 180),
+          value: 1,
+        );
 
   Timer? _rowActionsTimer;
   final Stopwatch _scrollClock = Stopwatch()..start();
@@ -101,16 +113,18 @@ class _NowPlayingPageState extends State<NowPlayingPage>
     super.initState();
     controller = Get.find<NowPlayingPageController>();
     _currentTrackId = ValueNotifier<String>(controller.currentTrackId);
-    _currentTrackIdWorker = ever<Track?>(
+    _updateCurrentTrack();
+    _currentTrackWorker = everAll([
+      controller.filteredPlayingList,
       controller.playController.nowPlayingTrackRx,
-      (_) => _currentTrackId.value = controller.currentTrackId,
-    );
+    ], (_) => _updateCurrentTrack());
+    _listController.addListener(_scheduleScrollButtonUpdate);
     // 首帧就按已知行高定位到当前播放项附近，避免先构建列表顶部的窗口、
     // 再通过 jumpToItem 跳转导致同一帧内构建两批列表项。
     scrollController = ScrollController(
-      initialScrollOffset: _initialScrollOffset(),
+      initialScrollOffset: math.max(0, _currentTrackIndex) * _kTrackRowHeight,
     );
-    scrollController.addListener(_onScroll);
+    if (!_mobileQueueGestures) scrollController.addListener(_onScroll);
     controller.scrollToCurrentTrack = scrollToCurrentTrack;
     // 搜索条件变化后结果列表会被整体替换，旧偏移量对新列表没有意义：
     // 一旦偏移量超过新列表的最大可滚动距离，列表会先渲染成空白，再回弹滑入。
@@ -123,8 +137,7 @@ class _NowPlayingPageState extends State<NowPlayingPage>
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // 此时列表已经在目标位置附近，这里只是精确居中对齐（微调，不会批量新建子项）
-      scrollToCurrentTrack(animated: false);
-      controller.showScrollButton.value = false; // 初始化时隐藏按钮
+      if (mounted) scrollToCurrentTrack(animated: false);
     });
   }
 
@@ -156,26 +169,45 @@ class _NowPlayingPageState extends State<NowPlayingPage>
     );
   }
 
-  /// 用固定行高估算当前播放项的位置，作为首帧的初始滚动偏移。
-  double _initialScrollOffset() {
-    final playingList = controller.filteredPlayingList;
-    final index = playingList.indexWhere(
-      (track) => track.id == controller.currentTrackId,
+  void _updateCurrentTrack() {
+    final id = controller.currentTrackId;
+    _currentTrackId.value = id;
+    _currentTrackIndex = controller.filteredPlayingList.indexWhere(
+      (track) => track.id == id,
     );
-    if (index <= 0) return 0;
-    return index * _kTrackRowHeight;
+    _scheduleScrollButtonUpdate();
+  }
+
+  // visibleRange 在 sliver 布局时更新，此时滚动偏移的监听已经执行过了。
+  void _scheduleScrollButtonUpdate() {
+    if (_scrollButtonUpdateScheduled) return;
+    _scrollButtonUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollButtonUpdateScheduled = false;
+      if (!mounted) return;
+      final range = _listController.isAttached
+          ? _listController.visibleRange
+          : null;
+      _showScrollButton.value =
+          range != null &&
+          _currentTrackIndex >= 0 &&
+          (_currentTrackIndex < range.$1 || _currentTrackIndex > range.$2);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   @override
   void dispose() {
     scrollController.removeListener(_onScroll);
     _searchQueryWorker?.dispose();
-    _currentTrackIdWorker?.dispose();
+    _currentTrackWorker?.dispose();
+    _listController.removeListener(_scheduleScrollButtonUpdate);
+    _listController.dispose();
     _currentTrackId.dispose();
     _hideTitleTip();
     _rowActionsTimer?.cancel();
     _rowActionsExpanded.dispose();
-    _rowActionsFade.dispose();
+    _rowActionsFade?.dispose();
     scrollController.dispose();
     controller.scrollToCurrentTrack = null;
     super.dispose();
@@ -189,7 +221,7 @@ class _NowPlayingPageState extends State<NowPlayingPage>
 
     return Scaffold(
       backgroundColor: Colors.transparent,
-      floatingActionButton: _buildScrollToCurrentButton(context, controller),
+      floatingActionButton: _buildScrollToCurrentButton(context),
       body: Container(
         decoration: BoxDecoration(
           color: theme.scaffoldBackgroundColor.withOpacity(0.95),
@@ -200,6 +232,13 @@ class _NowPlayingPageState extends State<NowPlayingPage>
         ),
         child: Column(
           children: [
+            if (_mobileQueueGestures)
+              QueueGestureHint(
+                eligible: () =>
+                    !useReorderableList.value &&
+                    !controller.isSearching.value &&
+                    controller.filteredPlayingList.isNotEmpty,
+              ),
             _buildHeader(context, controller),
             _buildSearchBar(context, controller),
             Expanded(
@@ -220,24 +259,6 @@ class _NowPlayingPageState extends State<NowPlayingPage>
     // 滚动时行会移动，标题浮层不再跟随，直接收起
     if (_titleTipEntry != null || _titleTipTimer != null) _hideTitleTip();
     _trackScrollSpeed();
-    // 使用 SuperSliverList 的 visibleRange API 判断当前播放歌曲是否在可视区域内
-    if (scrollController.hasClients && _listController.isAttached) {
-      final playingList = controller.filteredPlayingList;
-      final currentTrackId = controller.currentTrackId;
-      final currentIndex = playingList.indexWhere(
-        (track) => track.id == currentTrackId,
-      );
-
-      if (currentIndex != -1) {
-        final range = _listController.visibleRange;
-        final isCurrentVisible =
-            range != null &&
-            currentIndex >= range.$1 &&
-            currentIndex <= range.$2;
-
-        controller.showScrollButton.value = !isCurrentVisible;
-      }
-    }
   }
 
   /// 估算滚动速度，并据此在“快速滚动”与“变慢”之间切换行内操作按钮。
@@ -294,9 +315,9 @@ class _NowPlayingPageState extends State<NowPlayingPage>
     _lastRowActionsFlipMicros = now;
     _rowActionsExpanded.value = expanded;
     if (expanded) {
-      _rowActionsFade.forward(from: 0);
+      _rowActionsFade?.forward(from: 0);
     } else {
-      _rowActionsFade.value = 0;
+      _rowActionsFade?.value = 0;
     }
   }
 
@@ -379,14 +400,7 @@ class _NowPlayingPageState extends State<NowPlayingPage>
   }
 
   void scrollToCurrentTrack({bool animated = true}) async {
-    final playingList = controller.filteredPlayingList; // 使用过滤后的列表
-    final currentTrackId = controller.currentTrackId;
-
-    // 找到当前播放歌曲的索引
-    final currentIndex = playingList.indexWhere(
-      (track) => track.id == currentTrackId,
-    );
-
+    final currentIndex = _currentTrackIndex;
     if (currentIndex != -1 &&
         scrollController.hasClients &&
         _listController.isAttached) {
@@ -442,15 +456,16 @@ class _NowPlayingPageState extends State<NowPlayingPage>
           ),
           Expanded(
             child: Obx(() {
-              final playingList = controller.filteredPlayingList; // 使用过滤后的列表
-              final totalCount = controller.currentPlayingList.length;
-              final filteredCount = playingList.length;
-
+              final searching = controller.isSearching.value;
+              String title = '排序中';
+              if (searching || !useReorderableList.value) {
+                final total = controller.playController.currentPlayingRx.length;
+                title = searching && controller.searchQuery.value.isNotEmpty
+                    ? '搜索结果 (${controller.filteredPlayingList.length}/$total)'
+                    : '当前播放 ($total)';
+              }
               return Text(
-                controller.isSearching.value &&
-                        controller.searchQuery.value.isNotEmpty
-                    ? '搜索结果 ($filteredCount/$totalCount)'
-                    : '当前播放 ($totalCount)',
+                title,
                 style: theme.textTheme.titleLarge?.copyWith(
                   fontWeight: FontWeight.bold,
                 ),
@@ -657,7 +672,7 @@ class _NowPlayingPageState extends State<NowPlayingPage>
                 displayText: _displayTextOf(track),
                 currentTrackId: _currentTrackId,
                 rowActionsExpanded: _rowActionsExpanded,
-                rowActionsFade: _rowActionsFade,
+                rowActionsFade: _rowActionsFade ?? kAlwaysCompleteAnimation,
                 reorderEnabled: true,
                 query: query,
                 styles: styles,
@@ -690,7 +705,7 @@ class _NowPlayingPageState extends State<NowPlayingPage>
               displayText: _displayTextOf(track),
               currentTrackId: _currentTrackId,
               rowActionsExpanded: _rowActionsExpanded,
-              rowActionsFade: _rowActionsFade,
+              rowActionsFade: _rowActionsFade ?? kAlwaysCompleteAnimation,
               reorderEnabled: false,
               query: query,
               styles: styles,
@@ -724,31 +739,18 @@ class _NowPlayingPageState extends State<NowPlayingPage>
     );
   }
 
-  Widget _buildScrollToCurrentButton(
-    BuildContext context,
-    NowPlayingPageController controller,
-  ) {
+  Widget _buildScrollToCurrentButton(BuildContext context) {
     return Obx(() {
-      // 在搜索状态下，只有当前播放歌曲在搜索结果中时才显示浮动按钮
-      final shouldShow = controller.shouldShowFloatingButton;
-      final isCurrentInFilteredList = controller.filteredPlayingList.any(
-        (track) => track.id == controller.currentTrackId,
-      );
-
-      if (!shouldShow || !isCurrentInFilteredList || useReorderableList.value) {
+      if (!_showScrollButton.value || useReorderableList.value) {
         return SizedBox.shrink();
       }
 
-      return AnimatedScale(
-        scale: controller.showScrollButton.value ? 1.0 : 0.0,
-        duration: Duration(milliseconds: 200),
-        child: FloatingActionButton.small(
-          onPressed: scrollToCurrentTrack,
-          backgroundColor: Theme.of(context).colorScheme.primary,
-          foregroundColor: Colors.white,
-          tooltip: '定位到当前播放',
-          child: Icon(Icons.my_location, size: 20),
-        ),
+      return FloatingActionButton.small(
+        onPressed: scrollToCurrentTrack,
+        backgroundColor: Theme.of(context).colorScheme.primary,
+        foregroundColor: Colors.white,
+        tooltip: '定位到当前播放',
+        child: Icon(Icons.my_location, size: 20),
       );
     });
   }
@@ -766,7 +768,7 @@ class _NowPlayingPageState extends State<NowPlayingPage>
 ///   见 `_NowPlayingPageState._onTrackHover`；
 /// - 文案、TextStyle 都由列表层算好传进来，行内不做字符串拼接和 `copyWith`；
 /// - “是否当前播放”由 [currentTrackId] 这个 [ValueListenable] 驱动，
-///   切歌只重建状态真正变化的那一两行（见 [_CurrentTrackBuilder]）。
+///   切歌只重建状态真正变化的那一两行。
 class _TrackTile extends StatefulWidget {
   const _TrackTile({
     super.key,
@@ -871,66 +873,74 @@ class _RowStyles {
   }
 }
 
-/// 只在“这一行是不是当前播放项”真的变化时才重建。
-///
-/// 直接用 [ValueListenableBuilder] 的话，切歌时所有可见行都会重新 build 一遍；
-/// 这里记住上次的状态，未变化的行直接跳过。
-class _CurrentTrackBuilder extends StatefulWidget {
-  const _CurrentTrackBuilder({
-    required this.listenable,
-    required this.trackId,
-    required this.builder,
-  });
-
-  final ValueListenable<String> listenable;
-  final String trackId;
-  final Widget Function(BuildContext context, bool isCurrent) builder;
-
-  @override
-  State<_CurrentTrackBuilder> createState() => _CurrentTrackBuilderState();
-}
-
-class _CurrentTrackBuilderState extends State<_CurrentTrackBuilder> {
-  late bool _isCurrent = _compute();
-
-  bool _compute() => widget.trackId == widget.listenable.value;
+class _TrackTileState extends State<_TrackTile> {
+  bool _hovered = false;
+  bool _pressed = false;
+  late bool _isCurrent;
+  double _swipeDistance = 0;
+  bool _returning = false;
 
   @override
   void initState() {
     super.initState();
-    widget.listenable.addListener(_handleChanged);
+    _isCurrent = widget.track.id == widget.currentTrackId.value;
+    widget.currentTrackId.addListener(_onCurrentTrackChanged);
   }
 
   @override
-  void didUpdateWidget(covariant _CurrentTrackBuilder oldWidget) {
+  void didUpdateWidget(_TrackTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.listenable != widget.listenable) {
-      oldWidget.listenable.removeListener(_handleChanged);
-      widget.listenable.addListener(_handleChanged);
+    if (oldWidget.currentTrackId != widget.currentTrackId) {
+      oldWidget.currentTrackId.removeListener(_onCurrentTrackChanged);
+      widget.currentTrackId.addListener(_onCurrentTrackChanged);
     }
-    // build 紧接在其后，直接同步状态即可，这里不能 setState。
-    _isCurrent = _compute();
+    _isCurrent = widget.track.id == widget.currentTrackId.value;
+    if (_isCurrent ||
+        widget.reorderEnabled ||
+        oldWidget.track.id != widget.track.id) {
+      _clearSwipe();
+    }
   }
 
-  void _handleChanged() {
-    if (!mounted) return;
-    final next = _compute();
-    if (next != _isCurrent) setState(() => _isCurrent = next);
+  void _onCurrentTrackChanged() {
+    final next = widget.track.id == widget.currentTrackId.value;
+    if (next == _isCurrent) return;
+    setState(() {
+      _isCurrent = next;
+      if (next) _clearSwipe();
+    });
   }
 
   @override
   void dispose() {
-    widget.listenable.removeListener(_handleChanged);
+    widget.currentTrackId.removeListener(_onCurrentTrackChanged);
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) => widget.builder(context, _isCurrent);
-}
+  void _clearSwipe() {
+    _swipeDistance = 0;
+    _returning = false;
+  }
 
-class _TrackTileState extends State<_TrackTile> {
-  bool _hovered = false;
-  bool _pressed = false;
+  void _updateSwipe(DragUpdateDetails details) {
+    final width = context.size!.width;
+    final next = (_swipeDistance - details.delta.dx).clamp(0.0, width);
+    if (next != _swipeDistance) setState(() => _swipeDistance = next);
+  }
+
+  void _cancelSwipe() {
+    if (_swipeDistance > 0 && !_returning) setState(() => _returning = true);
+  }
+
+  void _endSwipe(DragEndDetails _) {
+    if (_swipeDistance > 0 &&
+        _swipeDistance >= math.min(96.0, context.size!.width * 0.35)) {
+      setState(_clearSwipe);
+      widget.controller.removeTrackFromList(widget.track);
+    } else {
+      _cancelSwipe();
+    }
+  }
 
   void _setPressed(bool value) {
     if (!mounted || _pressed == value) return;
@@ -939,13 +949,8 @@ class _TrackTileState extends State<_TrackTile> {
 
   @override
   Widget build(BuildContext context) {
-    final row = _CurrentTrackBuilder(
-      listenable: widget.currentTrackId,
-      trackId: widget.track.id,
-      builder: _buildRow,
-    );
-    // 移动端没有指针：连 MouseRegion 都不建。
-    if (!isDesktop) return row;
+    final row = _buildRow(context, _isCurrent);
+    if (_mobileQueueGestures || !isDesktop) return row;
     return MouseRegion(
       onEnter: (event) {
         if (_hovered) return;
@@ -968,7 +973,10 @@ class _TrackTileState extends State<_TrackTile> {
   Widget _buildRow(BuildContext context, bool isCurrent) {
     final styles = widget.styles;
     // 桌面端只在 hover / 当前播放项上构建操作按钮
-    final showActions = !isDesktop || _hovered || isCurrent;
+    final mobile = _mobileQueueGestures;
+    final showActions = !mobile && (!isDesktop || _hovered || isCurrent);
+    final allowLongPress = mobile && !widget.reorderEnabled;
+    final allowSwipe = allowLongPress && !isCurrent;
 
     // 背景色优先级：按压 > 当前播放 > hover（都是常数，行内不新算颜色）
     final Color? background = _pressed
@@ -984,6 +992,61 @@ class _TrackTileState extends State<_TrackTile> {
     // Semantics → MouseRegion → Builder → DefaultSelectionStyle → Semantics →
     // GestureDetector → RawGestureDetector → Listener（~12 个 Element），
     // 而一行里有 1 个 InkWell + 2 个 InkResponse。反馈改用上面那层背景色。
+    Widget content = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: Row(
+        children: [
+          // 固定宽度占位，保证有/无播放图标时标题都对齐
+          SizedBox(
+            width: 20,
+            child: isCurrent
+                ? Icon(Icons.graphic_eq, size: 20, color: styles.accent)
+                : null,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _buildHighlightedText(
+              widget.displayText,
+              widget.query,
+              isCurrent ? styles.titleCurrent : styles.title,
+              isCurrent ? styles.highlightCurrent : styles.highlight,
+            ),
+          ),
+          if (showActions)
+            _RowActionsSlot(
+              expanded: widget.rowActionsExpanded,
+              opacity: widget.rowActionsFade,
+              builder: (context) => _buildActions(styles, isCurrent),
+            ),
+        ],
+      ),
+    );
+
+    if (background != null) {
+      content = DecoratedBox(
+        decoration: BoxDecoration(
+          color: background,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: content,
+      );
+    }
+
+    if (allowSwipe && _swipeDistance > 0) {
+      content = _returning
+          ? TweenAnimationBuilder<double>(
+              tween: Tween(begin: _swipeDistance, end: 0),
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOut,
+              onEnd: () => setState(_clearSwipe),
+              builder: (context, distance, child) =>
+                  _swipeFeedback(context, distance, child!),
+              child: content,
+            )
+          : _swipeFeedback(context, _swipeDistance, content);
+    }
+
+    // 命中区域保持原位，只有手指正在拖动的歌曲才创建侧滑背景和位移。
     final row = SizedBox(
       height: _kTrackRowHeight,
       child: GestureDetector(
@@ -992,46 +1055,57 @@ class _TrackTileState extends State<_TrackTile> {
         onTapDown: (_) => _setPressed(true),
         onTapUp: (_) => _setPressed(false),
         onTapCancel: () => _setPressed(false),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(
-            children: [
-              // 固定宽度占位，保证有/无播放图标时标题都对齐
-              SizedBox(
-                width: 20,
-                child: isCurrent
-                    ? Icon(Icons.graphic_eq, size: 20, color: styles.accent)
-                    : null,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _buildHighlightedText(
-                  widget.displayText,
-                  widget.query,
-                  isCurrent ? styles.titleCurrent : styles.title,
-                  isCurrent ? styles.highlightCurrent : styles.highlight,
-                ),
-              ),
-              if (showActions)
-                _RowActionsSlot(
-                  expanded: widget.rowActionsExpanded,
-                  opacity: widget.rowActionsFade,
-                  builder: (context) => _buildActions(styles, isCurrent),
-                ),
-            ],
-          ),
-        ),
+        onLongPressStart: allowLongPress
+            ? (details) => song_dialog(
+                context,
+                widget.track,
+                position: details.globalPosition,
+              )
+            : null,
+        onHorizontalDragStart: allowSwipe
+            ? (_) {
+                if (_returning) setState(_clearSwipe);
+              }
+            : null,
+        dragStartBehavior: DragStartBehavior.down,
+        onHorizontalDragUpdate: allowSwipe ? _updateSwipe : null,
+        onHorizontalDragEnd: allowSwipe ? _endSwipe : null,
+        onHorizontalDragCancel: allowSwipe ? _cancelSwipe : null,
+        child: content,
       ),
     );
-
-    // 只有需要背景时（当前播放 / hover / 按压）才多一层绘制节点。
-    if (background == null) return row;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(12),
-      ),
+    if (!mobile) return row;
+    return Semantics(
+      onDismiss: allowSwipe
+          ? () => widget.controller.removeTrackFromList(widget.track)
+          : null,
       child: row,
+    );
+  }
+
+  Widget _swipeFeedback(BuildContext context, double distance, Widget child) {
+    final colors = Theme.of(context).colorScheme;
+    return ClipRect(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned(
+            right: 0,
+            top: 0,
+            bottom: 0,
+            width: distance,
+            child: ColoredBox(
+              color: colors.errorContainer,
+              child: Icon(
+                Icons.delete_outline,
+                color: colors.onErrorContainer,
+                size: 20,
+              ),
+            ),
+          ),
+          Transform.translate(offset: Offset(-distance, 0), child: child),
+        ],
+      ),
     );
   }
 

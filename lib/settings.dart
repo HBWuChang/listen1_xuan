@@ -540,6 +540,19 @@ class _SettingsPageState extends State<SettingsPage> {
                                 ),
                               ),
                               ListTile(
+                                leading: const Icon(Icons.touch_app_outlined),
+                                title: const Text('重置播放队列手势提示'),
+                                subtitle: const Text('下次打开播放队列时重新展示'),
+                                onTap: () async {
+                                  await settingsController
+                                      .resetQueueGesturesHint();
+                                  showSuccessSnackbar(
+                                    '已重置播放队列手势提示',
+                                    null,
+                                  );
+                                },
+                              ),
+                              ListTile(
                                 leading: const Icon(Icons.password),
                                 title: const Text('一次性验证码'),
                                 subtitle: const Text('点击复制一次性验证码'),

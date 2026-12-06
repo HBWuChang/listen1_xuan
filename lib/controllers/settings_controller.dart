@@ -229,6 +229,39 @@ class SettingsController extends GetxController {
   }
 
   static const String searchUseLastSourceKey = 'searchUseLastSource';
+  static const _queueGesturesHintKey = 'nowPlayingGesturesHintShown';
+  final queueGesturesHintShown = RxnBool();
+
+  // 操作提示按设备记录，独立于会同步的用户设置。
+  Future<void> loadQueueGesturesHint() async {
+    if (queueGesturesHintShown.value != null) return;
+    try {
+      final seen = await getString(_queueGesturesHintKey) == '1';
+      queueGesturesHintShown.value ??= seen;
+    } catch (error) {
+      logger.w('读取播放队列手势提示状态失败：$error');
+    }
+  }
+
+  Future<void> markQueueGesturesHintSeen() async {
+    if (queueGesturesHintShown.value == true) return;
+    queueGesturesHintShown.value = true;
+    try {
+      await setString(_queueGesturesHintKey, '1');
+    } catch (error) {
+      logger.w('保存播放队列手势提示状态失败：$error');
+    }
+  }
+
+  Future<void> resetQueueGesturesHint() async {
+    queueGesturesHintShown.value = false;
+    try {
+      await setString(_queueGesturesHintKey, '0');
+    } catch (error) {
+      logger.w('重置播放队列手势提示状态失败：$error');
+    }
+  }
+
   static const String showSomeTipsKey = 'showSomeTips';
   bool get showSomeTips => settings[showSomeTipsKey] as bool? ?? true;
   set showSomeTips(bool value) {
