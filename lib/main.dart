@@ -42,6 +42,7 @@ import 'pages/feedback/feedback_routes.dart';
 import 'pages/feedback/feedback_route_observer.dart';
 import 'pages/startup_page.dart';
 import 'services/startup_tips_service.dart';
+import 'controllers/device_transfer_controller.dart';
 import 'pages/settings/settings_supabase_login_page.dart';
 import 'pages/settings/settings_supabase_password_login_page.dart';
 import 'pages/settings/cache_naming_page.dart';
@@ -240,6 +241,7 @@ Future<void> _initializeAppForHome(SettingsController settingsController) async 
   Get.put(XSearchController(), permanent: true);
   Get.put(UpdController(), permanent: true);
   Get.put(HomeController(), permanent: true);
+  Get.put(DeviceTransferController(), permanent: true);
   Get.put(PasteController(), permanent: true);
   if (isAndroid) Get.put(ReceiveSharingIntentController(), permanent: true);
   init_apkfilepath();
@@ -486,6 +488,7 @@ class _MyHomePageState extends State<MyHomePage>
     draggableToastManager = ToastOverlayManager.instance;
     draggableToastManager.init(navigatorKey.currentContext!);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) Get.find<DeviceTransferController>().uiReady();
       if (mounted && Get.isRegistered<FeedbackPushNavigationController>()) {
         Get.find<FeedbackPushNavigationController>().setReady();
       }

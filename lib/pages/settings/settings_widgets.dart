@@ -163,6 +163,7 @@ Widget _buildSupabasePanel() {
                 },
               ),
             ),
+            const DeviceTransferSettings(),
             Obx(
               () => SwitchListTile(
                 contentPadding: EdgeInsets.zero,

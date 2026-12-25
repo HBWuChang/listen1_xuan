@@ -51,6 +51,7 @@ class MotorCircularProgressIndicator extends xuan.ProgressIndicator {
 
   final double? strokeWidth;
   final double? strokeAlign;
+  /// 进度弧和轨道的端点样式。未指定时沿用主题，主题未设置时默认圆角。
   final StrokeCap? strokeCap;
   final BoxConstraints? constraints;
   final double? trackGap;
@@ -253,7 +254,8 @@ class _MotorCircularProgressIndicatorState
         widget.strokeAlign ??
         indicatorTheme.strokeAlign ??
         MotorCircularProgressIndicator.strokeAlignCenter;
-    final StrokeCap? strokeCap = widget.strokeCap ?? indicatorTheme.strokeCap;
+    final strokeCap =
+        widget.strokeCap ?? indicatorTheme.strokeCap ?? StrokeCap.round;
     final BoxConstraints constraints =
         widget.constraints ??
         indicatorTheme.constraints ??
@@ -318,7 +320,7 @@ class _MotorCircularProgressIndicatorPainter extends CustomPainter {
     this.trackColor,
     required this.strokeWidth,
     required this.strokeAlign,
-    this.strokeCap,
+    required this.strokeCap,
     this.trackGap,
     this.still = false,
   }) : super(repaint: repaint);
@@ -329,7 +331,7 @@ class _MotorCircularProgressIndicatorPainter extends CustomPainter {
   final Color valueColor;
   final double strokeWidth;
   final double strokeAlign;
-  final StrokeCap? strokeCap;
+  final StrokeCap strokeCap;
   final double? trackGap;
 
   /// The platform asked for reduced motion: breathe in place instead of turning.
@@ -352,7 +354,7 @@ class _MotorCircularProgressIndicatorPainter extends CustomPainter {
       final backgroundPaint = Paint()
         ..color = trackColor!
         ..strokeWidth = strokeWidth
-        ..strokeCap = strokeCap ?? StrokeCap.round
+        ..strokeCap = strokeCap
         ..style = PaintingStyle.stroke;
 
       final radius = arcActualSize.shortestSide / 2;
@@ -380,29 +382,10 @@ class _MotorCircularProgressIndicatorPainter extends CustomPainter {
     final paint = Paint()
       ..color = valueColor.withValues(alpha: valueColor.a * arc.opacity)
       ..strokeWidth = strokeWidth
-      ..strokeCap =
-          strokeCap ??
-          (arc.spinnerWeight == 1.0 ? StrokeCap.round : StrokeCap.butt)
+      ..strokeCap = strokeCap
       ..style = PaintingStyle.stroke;
 
     canvas.drawArc(arcRect, arc.start, arc.sweep, false, paint);
-
-    // Let the default round caps shrink with the spinner during a morph.
-    if (strokeCap == null &&
-        arc.spinnerWeight > 0.0 &&
-        arc.spinnerWeight < 1.0) {
-      final capRadius = strokeWidth * arc.spinnerWeight / 2;
-      paint.style = PaintingStyle.fill;
-      for (final angle in [arc.start, arc.start + arc.sweep]) {
-        final center =
-            arcRect.center +
-            Offset(
-              math.cos(angle) * arcRect.width / 2,
-              math.sin(angle) * arcRect.height / 2,
-            );
-        canvas.drawCircle(center, capRadius, paint);
-      }
-    }
   }
 
   @override

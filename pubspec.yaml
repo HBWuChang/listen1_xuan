@@ -3,7 +3,7 @@ description: "Rewrite From listen1"
 
 publish_to: "none"
 
-version: 2.7.6+56
+version: 2.7.7+57
 
 environment:
   sdk: ^3.10.0
@@ -28,6 +28,7 @@ dependencies:
   firebase_messaging: 15.2.10
   uuid: ^4.5.1
   crypto: ^3.0.1
+  cryptography: ^2.9.0
   html: ^0.15.0
   marquee: ^2.3.0
   audioplayers: 6.5.1

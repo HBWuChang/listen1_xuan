@@ -1,0 +1,10 @@
+{
+  "name": "listen1-file-transfer",
+  "main": "index.js",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "l1ft.040905.xyz", "custom_domain": true }],
+  "durable_objects": { "bindings": [{ "name": "ROOMS", "class_name": "AccountRelay" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AccountRelay"] }]
+}

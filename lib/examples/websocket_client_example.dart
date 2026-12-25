@@ -1485,13 +1485,7 @@ class WebSocketClientHelper {
         onPressed: () async {
           await showControlPanel();
         },
-        onLongPress: () {
-          if (controller != null && !controller.isConnected) {
-            controller.connect();
-          } else {
-            Get.find<PasteController>().trySendNowClip();
-          }
-        },
+        onLongPress: Get.find<PasteController>().trySendNowClip,
       );
     });
   }

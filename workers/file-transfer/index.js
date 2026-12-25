@@ -1,0 +1,122 @@
+import { DurableObject } from 'cloudflare:workers';
+
+const auth = 'https://jtvxrwybwvgpqobyhaoy.supabase.co/auth/v1/user';
+const reject = status => new Response(null, { status });
+
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path === '/health') return new Response('listen1-transfer-v1');
+    const quota = path === '/quota' && request.method === 'GET';
+    if (!quota && path !== '/v1') return reject(404);
+    if (!quota && request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return reject(426);
+    const authorization = request.headers.get('Authorization');
+    const apikey = request.headers.get('apikey');
+    const room = request.headers.get('X-Room');
+    const role = request.headers.get('X-Role');
+    if (!authorization?.startsWith('Bearer ') || !apikey) return reject(401);
+    if (!quota && (!/^[a-f0-9]{64}$/.test(room ?? '') || !['send','receive'].includes(role))) return reject(400);
+    const user = await fetch(auth, {
+      headers: { authorization, apikey }, redirect: 'manual', signal: AbortSignal.timeout(8000)
+    });
+    if (!user.ok) return reject(user.status >= 500 ? 503 : 401);
+    const { id, is_anonymous, role: userRole } = await user.json();
+    if (!id || is_anonymous || userRole !== 'authenticated') return reject(403);
+    if (quota) {
+      const usage = await env.ROOMS.getByName('usage-v1').usage(0, 0);
+      return Response.json(usage, { headers: { 'Cache-Control': 'no-store' } });
+    }
+    // Only the authenticated user id selects the object. No credentials in URLs or attachments.
+    return env.ROOMS.getByName(id).fetch('https://relay/v1', {
+      headers: { Upgrade: 'websocket', 'X-Room': room, 'X-Role': role }
+    });
+  }
+};
+
+export class AccountRelay extends DurableObject {
+  // Single internal counter, independent of user rooms. No file metadata.
+  // Count a call to this counter too. Duration is a conservative estimate
+  // using sender connection time, since actual hibernation is not observable.
+  async usage(requests, milliseconds) {
+    const day = new Date().toISOString().slice(0, 10);
+    const previous = await this.ctx.storage.get('today');
+    const sum = previous?.day === day ? previous : { day, units: 0, ms: 0 };
+    sum.units += 20 + requests;
+    sum.ms += milliseconds;
+    await this.ctx.storage.put('today', sum);
+    return { day, requests: Math.ceil(sum.units / 20), duration: sum.ms / 8000,
+             requestLimit: 100000, durationLimit: 13000 };
+  }
+
+  report(units, ms = 0) {
+    this.ctx.waitUntil(this.env.ROOMS.getByName('usage-v1').usage(units, ms)
+      .catch(() => console.warn('usage unavailable')));
+  }
+
+  flush(ws, state) {
+    const now = Date.now();
+    this.report(state.units, state.role === 'send' ? now - state.since : 0);
+    state.units = 0;
+    state.since = now;
+    ws.serializeAttachment(state);
+  }
+
+  async fetch(request) {
+    const room = request.headers.get('X-Room');
+    const role = request.headers.get('X-Role');
+    const sockets = this.ctx.getWebSockets();
+    const partners = this.ctx.getWebSockets(room);
+    if (sockets.length >= 8 || partners.length >= 2 ||
+        partners.some(ws => ws.deserializeAttachment().role === role)) return reject(409);
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, [room]);
+    server.serializeAttachment({ role, room, started: Date.now(), since: Date.now(), units: 20 });
+    if (partners.length === 1) {
+      partners[0].send('ready');
+      server.send('ready');
+    }
+    if (await this.ctx.storage.getAlarm() === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 60000);
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage(ws, data) {
+    const state = ws.deserializeAttachment();
+    const { room, role } = state;
+    state.units++;
+    if (state.units >= 400) this.flush(ws, state);
+    else ws.serializeAttachment(state);
+    const peer = this.ctx.getWebSockets(room).find(other => other !== ws);
+    if (!peer || !(data instanceof ArrayBuffer) || data.byteLength < 16 ||
+        data.byteLength > (role === 'send' ? 524288 + 16 : 64)) {
+      this.closeRoom(ws);
+      return;
+    }
+    peer.send(data);
+  }
+
+  closeRoom(ws) {
+    const state = ws.deserializeAttachment();
+    if (state.units || state.role === 'send') this.flush(ws, state);
+    for (const socket of this.ctx.getWebSockets(state.room)) {
+      socket.close(1000, 'ended');
+    }
+  }
+
+  webSocketClose(ws) { this.closeRoom(ws); }
+  webSocketError(ws) { this.closeRoom(ws); }
+
+  async alarm() {
+    this.report(20);
+    const sockets = this.ctx.getWebSockets();
+    for (const ws of sockets) {
+      const { started, room } = ws.deserializeAttachment();
+      if (Date.now() - started > 7200000 ||
+          (this.ctx.getWebSockets(room).length < 2 && Date.now() - started > 45000)) {
+        this.closeRoom(ws);
+      }
+    }
+    if (sockets.length) await this.ctx.storage.setAlarm(Date.now() + 60000);
+  }
+}

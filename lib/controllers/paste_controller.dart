@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart' as dio_pkg;
@@ -13,6 +14,8 @@ import 'package:pasteboard/pasteboard.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
+import 'device_transfer_controller.dart';
+import '../services/device_transfer.dart';
 import '../funcs.dart';
 import '../global_settings_animations.dart';
 import '../main.dart';
@@ -93,6 +96,7 @@ class PasteController extends GetxController {
       // 其次检查图片
       final image = await Pasteboard.image;
       if (image != null && image.isNotEmpty) {
+        _revision++;
         pastedImage.value = image;
         pastedFiles.clear();
         pastedText.value = null;
@@ -124,8 +128,39 @@ class PasteController extends GetxController {
     }
   }
 
+  int _revision = 0;
+
+  bool _offer(Object key, Future<TransferSource> Function() snapshot) {
+    if (!Get.isRegistered<DeviceTransferController>()) return false;
+    final revision = _revision;
+    return Get.find<DeviceTransferController>().offer(
+      key,
+      snapshot,
+      onSuccess: () {
+        if (revision != _revision) return;
+        pastedFiles.value = <String>[];
+        pastedText.value = null;
+        pastedImage.value = null;
+      },
+    );
+  }
+
+  // A connected but ambiguous LAN target is not a missing connection.
+  bool _offline(
+    WebSocketClientController? client,
+    WebSocketCardController? server,
+  ) {
+    if (client?.isConnected == true) return false;
+    if ((server?.clientCount ?? 0) > 0) {
+      showInfoSnackbar('已连接多个 WebSocket 客户端', '请仅保留一个客户端后再发送');
+      return false;
+    }
+    return true;
+  }
+
   /// 文件粘贴回调
   void onFilesPasted(List<String> files) {
+    _revision++;
     debugPrint('[PasteController] 粘贴了 ${files.length} 个文件');
     for (final f in files) {
       debugPrint('  -> $f');
@@ -156,7 +191,9 @@ class PasteController extends GetxController {
       return;
     }
 
-    // 没有连接时，仅本地提示
+    if (!_offline(wsc, wss)) return;
+    final paths = List<String>.unmodifiable(files);
+    if (_offer(paths, () => TransferSource.files(paths))) return;
     showInfoSnackbar('粘贴了 ${files.length} 个文件', files.first.split('/').last);
   }
 
@@ -331,7 +368,13 @@ class PasteController extends GetxController {
       return;
     }
 
-    // 没有连接时，仅本地提示
+    if (!_offline(wsc, wss)) return;
+    if (_offer(
+      imageData,
+      () async => TransferSource.memory('image', fileName, imageData),
+    )) {
+      return;
+    }
     showInfoSnackbar('粘贴了图片,但无事发生', null);
   }
 
@@ -433,6 +476,7 @@ class PasteController extends GetxController {
 
   /// 文本粘贴回调
   void onTextPasted(String text) {
+    _revision++;
     final wsc = Get.isRegistered<WebSocketClientController>()
         ? Get.find<WebSocketClientController>()
         : null;
@@ -452,7 +496,13 @@ class PasteController extends GetxController {
         WebSocketMessageBuilder.createSendPasteTextMessage(text),
       );
       showInfoSnackbar('尝试发送剪切板到WS客户端', null);
+      return;
     }
+    if (!_offline(wsc, wss)) return;
+    _offer(
+      Object(),
+      () async => TransferSource.memory('text', 'text', utf8.encode(text)),
+    );
   }
 
   Future<void> onReceivedPasteText(String text) async {

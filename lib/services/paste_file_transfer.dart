@@ -110,7 +110,6 @@ class PasteFileTransfer {
     ).create(recursive: true);
     final staging = await root.createTemp('transfer-');
     _active.add(staging.path);
-    final published = <String>[];
     try {
       final body = File(p.join(staging.path, 'body'));
       final length = await _write(stream, body, isCancelled);
@@ -154,6 +153,45 @@ class PasteFileTransfer {
         if (files.isEmpty) throw const FormatException('No files received');
       }
       _checkCancelled(isCancelled);
+      return _publish(files, saveDir);
+    } finally {
+      await _deleteStaging(staging);
+    }
+  }
+
+  /// Each authenticated stream must match the length approved by the user.
+  static Future<List<String>> receiveBatch({
+    required String saveDir,
+    required List<({String name, int size})> entries,
+    required Stream<List<int>> Function(int index) read,
+    required bool Function() isCancelled,
+  }) async {
+    final root = await Directory(
+      p.join(saveDir, stagingDirectoryName),
+    ).create(recursive: true);
+    final staging = await root.createTemp('relay-');
+    _active.add(staging.path);
+    try {
+      final files = <(File, String)>[];
+      for (var i = 0; i < entries.length; i++) {
+        final name = _safeName(entries[i].name);
+        final file = File(p.join(staging.path, 'part-$i'));
+        final length = await _write(read(i), file, isCancelled);
+        if (length != entries[i].size) {
+          throw const FormatException('Incomplete transfer');
+        }
+        files.add((file, name));
+      }
+      _checkCancelled(isCancelled);
+      return _publish(files, saveDir);
+    } finally {
+      await _deleteStaging(staging);
+    }
+  }
+
+  static List<String> _publish(List<(File, String)> files, String saveDir) {
+    final published = <String>[];
+    try {
       // No await between checking and rename: concurrent transfers in this
       // isolate cannot select the same destination. Staging is on the same FS.
       for (final (file, name) in files) {
@@ -185,8 +223,6 @@ class PasteFileTransfer {
         }
       }
       rethrow;
-    } finally {
-      await _deleteStaging(staging);
     }
   }
 
