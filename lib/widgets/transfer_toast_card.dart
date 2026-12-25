@@ -56,8 +56,6 @@ class TransferToastCard extends StatelessWidget {
   );
 }
 
-/// The draggable toast measures its content only once. Reserve both lines
-/// before progress arrives, including when Android switches fallback fonts.
 class TransferStatusText extends StatelessWidget {
   const TransferStatusText(this.message, {super.key});
   final String message;
