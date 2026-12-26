@@ -95,7 +95,7 @@ class TransferKeys {
         .deriveKey(
           secretKey: shared,
           nonce: utf8.encode(id),
-          info: utf8.encode('l1ft-v1:${manifest.encode()}'),
+          info: utf8.encode('l1ft-v2:${manifest.encode()}'),
         );
     final bytes = await material.extractBytes();
     return TransferKeys._(
@@ -105,163 +105,335 @@ class TransferKeys {
   }
 }
 
+typedef _Block = ({int file, int offset, int size});
+
+class _Pending {
+  _Pending(this.frame, this.block);
+  final Uint8List frame;
+  final _Block block;
+  int attempts = 0;
+  int sent = 0;
+  int lane = -1;
+}
+
 class DeviceTransfer {
-  static const chunk = 512 * 1024;
-  static const window = 4;
+  static const chunk = 256 * 1024;
+  static const defaultLanes = 16;
+  static const maxLanes = 64;
+  static const _window = 64; // At most 16 MiB of unique unacknowledged payload.
+  static const _perLane = 4;
+  static const _finalAck = 0xffffffff;
+
+  static int lanesFor(TransferManifest manifest, int requested) {
+    if (manifest.isText) return 1;
+    return min(requested.clamp(1, maxLanes), _blocks(manifest));
+  }
+
+  static int _blocks(TransferManifest m) => m.entries.fold(
+    0,
+    (total, e) => total + max(1, (e.size + chunk - 1) ~/ chunk),
+  );
+
   final _cipher = Chacha20.poly1305Aead();
   final TransferKeys keys;
   final TransferManifest manifest;
   final void Function(int bytes, int index) progress;
-  DeviceTransfer(this.keys, this.manifest, this.progress);
-  WebSocket? _socket;
-  late StreamIterator<dynamic> _input;
-  bool cancelled = false;
-  int _sequence = 0, _count = 0;
+  final Duration tailDelay;
+  DeviceTransfer(
+    this.keys,
+    this.manifest,
+    this.progress, {
+    this.tailDelay = const Duration(seconds: 2),
+  });
+
+  final clock = Stopwatch();
+  final _events = StreamController<(int, Object?)>();
+  final _opened = <int, WebSocket>{};
+  final _ready = <int, WebSocket>{};
+  final _pending = <int, _Pending>{};
+  final _load = <int, int>{};
+  late final int _total = _blocks(manifest);
+  bool cancelled = false, _finished = false;
+  int _remaining = 0, _bytes = 0, _next = 0, _lastProgress = 0;
+  int get _now => clock.elapsedMilliseconds;
 
   void cancel() {
     cancelled = true;
-    _socket?.close();
+    if (!_finished) _events.add((-1, null));
   }
 
-  Future<dynamic> _next() async {
-    if (cancelled ||
-        !await _input.moveNext().timeout(const Duration(seconds: 45))) {
-      throw const HttpException('Relay disconnected');
+  _Block _block(int seq) {
+    for (var i = 0; i < manifest.entries.length; i++) {
+      final length = manifest.entries[i].size;
+      final count = max(1, (length + chunk - 1) ~/ chunk);
+      if (seq < count) {
+        final offset = seq * chunk;
+        return (file: i, offset: offset, size: min(chunk, length - offset));
+      }
+      seq -= count;
     }
-    return _input.current;
+    throw const FormatException('Invalid block');
   }
 
-  // Distinct nonce spaces for data and cumulative acknowledgements.
-  Uint8List _nonce(bool ack) =>
+  // The same encrypted block may travel over multiple lanes. A retry never
+  // reads the source again. ACKs and data have disjoint nonce domains.
+  Uint8List _nonce(int seq, bool ack) =>
       (ByteData(12)
             ..setUint32(0, ack ? 1 : 0)
-            ..setUint64(4, _sequence))
+            ..setUint64(4, seq))
           .buffer
           .asUint8List();
 
-  Future<void> _write(List<int> bytes, {bool ack = false}) async {
+  Future<Uint8List> _seal(int seq, List<int> bytes, {bool ack = false}) async {
     final box = await _cipher.encrypt(
       bytes,
       secretKey: keys.key,
-      nonce: _nonce(ack),
+      nonce: _nonce(seq, ack),
     );
-    if (cancelled) throw const HttpException('Cancelled');
-    _socket!.add(box.concatenation(nonce: false));
+    final frame = Uint8List(4 + bytes.length + 16);
+    ByteData.sublistView(frame).setUint32(0, seq);
+    frame.setRange(4, 4 + bytes.length, box.cipherText);
+    frame.setRange(4 + bytes.length, frame.length, box.mac.bytes);
+    return frame;
   }
 
-  Future<List<int>> _read(int size, {bool ack = false}) async {
-    final frame = await _next();
-    if (frame is! List<int> || frame.length != size + 16) {
-      throw const FormatException('Invalid frame');
+  Future<List<int>> _open(Uint8List frame, int seq, int size, bool ack) async {
+    if (frame.length != size + 20) {
+      throw const FormatException('Invalid block length');
     }
-    final box = SecretBox(
-      frame.sublist(0, size),
-      nonce: _nonce(ack),
-      mac: Mac(frame.sublist(size)),
+    return _cipher.decrypt(
+      SecretBox(
+        Uint8List.sublistView(frame, 4, 4 + size),
+        nonce: _nonce(seq, ack),
+        mac: Mac(Uint8List.sublistView(frame, 4 + size)),
+      ),
+      secretKey: keys.key,
     );
-    return _cipher.decrypt(box, secretKey: keys.key);
   }
 
-  bool _last(int index, int offset) =>
-      index == manifest.entries.length - 1 &&
-      offset == manifest.entries.last.size;
+  Future<void> _join(int lane, Future<WebSocket> Function(int) connect) async {
+    try {
+      final socket = await connect(lane);
+      if (_finished || cancelled) {
+        await socket.close();
+        return;
+      }
+      _opened[lane] = socket;
+      await for (final data in socket) {
+        if (_finished) break;
+        _events.add((lane, data));
+      }
+    } catch (_) {
+      // Other lanes continue, including when only one peer could connect.
+    } finally {
+      if (!_finished) _events.add((lane, null));
+    }
+  }
+
+  Stream<(int, Uint8List)> _messages() async* {
+    await for (final (lane, data) in _events.stream) {
+      if (cancelled) throw const HttpException('Cancelled');
+      if (data == 'ready') {
+        if (!_opened.containsKey(lane)) continue;
+        _ready[lane] = _opened[lane]!;
+        if (!clock.isRunning) clock.start();
+      } else if (data == null && lane >= 0) {
+        _ready.remove(lane);
+        _opened.remove(lane);
+        if (--_remaining == 0) throw const HttpException('No usable lanes');
+      } else if (data is Uint8List &&
+          data.length >= 20 &&
+          _ready.containsKey(lane)) {
+        yield (lane, data);
+        continue;
+      }
+      if (_now - _lastProgress > 45000) throw TimeoutException('No progress');
+      if (_ready.isNotEmpty) yield (-1, Uint8List(0));
+    }
+  }
+
+  int? _select({int avoid = -1, bool rescue = false}) {
+    int? best;
+    for (final id in _ready.keys) {
+      if (id == avoid && _ready.length > 1) continue;
+      final load = _load[id] ?? 0;
+      if (load < _perLane + (rescue ? 1 : 0) &&
+          (best == null || load < (_load[best] ?? 0))) {
+        best = id;
+      }
+    }
+    return best;
+  }
+
+  void _dispatch(int lane, _Pending part) {
+    if (part.lane >= 0) _load[part.lane] = _load[part.lane]! - 1;
+    part.lane = lane;
+    part.sent = _now;
+    part.attempts++;
+    _load[lane] = (_load[lane] ?? 0) + 1;
+    _ready[lane]!.add(part.frame);
+  }
 
   Future<void> _send(TransferSource source) async {
-    for (var i = 0; i < manifest.entries.length; i++) {
-      final length = manifest.entries[i].size;
-      final file = source.bytes == null
-          ? await File(source.paths[i]).open()
-          : null;
-      try {
-        if (file != null && await file.length() != length) {
-          throw const FormatException('File changed');
-        }
-        var offset = 0;
-        do {
-          final size = min(chunk, length - offset);
-          final data = file == null
-              ? Uint8List.sublistView(source.bytes!, offset, offset + size)
-              : await file.read(size);
-          if (data.length != size) throw const FormatException('File changed');
-          await _write(data);
-          offset += size;
-          _sequence++;
-          _count += size;
-          final last = _last(i, offset);
-          if (last || _sequence % window == 0) {
-            final ack = await _read(1, ack: true);
-            if (ack.single != (last ? 1 : 0)) {
-              throw const FormatException('Invalid acknowledgement');
-            }
-            progress(_count, i);
+    RandomAccessFile? file;
+    var index = -1;
+    try {
+      await for (final (id, frame) in _messages()) {
+        if (id >= 0) {
+          final seq = ByteData.sublistView(frame).getUint32(0);
+          await _open(frame, seq, 0, true);
+          if (seq == _finalAck) {
+            progress(manifest.size, manifest.entries.length - 1);
+            return;
           }
-        } while (offset < length);
-      } finally {
-        await file?.close();
+          final part = _pending.remove(seq);
+          if (part != null) {
+            _load[part.lane] = _load[part.lane]! - 1;
+            _bytes += part.block.size;
+            _lastProgress = _now;
+            progress(_bytes, part.block.file);
+          }
+        }
+        // An ACK immediately frees one slot. No batch-wide barrier.
+        while (_pending.length < _window && _next < _total && !cancelled) {
+          final lane = _select();
+          if (lane == null) break;
+          final block = _block(_next);
+          if (source.bytes == null && index != block.file) {
+            await file?.close();
+            index = block.file;
+            file = await File(source.paths[index]).open();
+            if (await file.length() != manifest.entries[index].size) {
+              throw const FormatException('File changed');
+            }
+          }
+          final bytes = file == null
+              ? Uint8List.sublistView(
+                  source.bytes!,
+                  block.offset,
+                  block.offset + block.size,
+                )
+              : await file.read(block.size);
+          if (bytes.length != block.size) {
+            throw const FormatException('File changed');
+          }
+          final part = _Pending(await _seal(_next, bytes), block);
+          if (cancelled) break;
+          _pending[_next++] = part;
+          _dispatch(lane, part);
+        }
+        final tail =
+            _next == _total && _pending.length <= max(4, _ready.length);
+        for (final part in _pending.values) {
+          final lost = !_ready.containsKey(part.lane);
+          final threshold =
+              (tail ? tailDelay.inMilliseconds : 10000) * part.attempts;
+          if (part.attempts >= 4) {
+            if (_now - part.sent > 15000) {
+              throw TimeoutException('Block retries exhausted');
+            }
+            continue;
+          }
+          if (!lost && _now - part.sent < threshold) continue;
+          // If all lanes are full, allow one extra rescue slot per lane.
+          // Otherwise a lost window of ACKs could prevent every retry.
+          final other = _select(avoid: part.lane, rescue: true);
+          if (other != null || (_ready.length == 1 && !lost)) {
+            _dispatch(other ?? part.lane, part);
+          }
+        }
       }
+    } finally {
+      await file?.close();
     }
   }
 
-  Stream<List<int>> _receive(int index) async* {
-    final length = manifest.entries[index].size;
-    var offset = 0;
-    do {
-      final size = min(chunk, length - offset);
-      yield await _read(size);
-      offset += size;
-      _sequence++;
-      _count += size;
-      progress(_count, index);
-      if (!_last(index, offset) && _sequence % window == 0) {
-        await _write([0], ack: true);
+  Future<void> _receive(Future<void> Function(_Block, List<int>) write) async {
+    final saved = <int>{};
+    await for (final (lane, frame) in _messages()) {
+      if (lane < 0) continue;
+      final seq = ByteData.sublistView(frame).getUint32(0);
+      final block = _block(seq);
+      final bytes = await _open(frame, seq, block.size, false);
+      if (saved.add(seq)) {
+        await write(block, bytes);
+        _lastProgress = _now;
+        _bytes += bytes.length;
+        progress(_bytes, block.file);
+        if (cancelled) throw const HttpException('Cancelled');
+        if (saved.length == _total) return;
       }
-    } while (offset < length);
+      _ready[lane]!.add(await _seal(seq, const [], ack: true));
+    }
   }
 
-  Future<void> run({
-    required Future<WebSocket> Function() connect,
+  /// Returns the final local paths only for a successful file or image receipt.
+  Future<List<String>> run({
+    required Future<WebSocket> Function(int lane) connect,
+    int lanes = defaultLanes,
     TransferSource? source,
     required Future<String> Function() directory,
     required Future<void> Function(String) copyText,
   }) async {
-    final pending = connect();
+    if (_total >= _finalAck) throw const FormatException('Too many blocks');
+    _remaining = lanesFor(manifest, lanes);
+    for (var i = 0; i < _remaining; i++) {
+      unawaited(_join(i, connect));
+    }
+    final timer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => _events.add((-1, null)),
+    );
+    final timeout = Timer(const Duration(seconds: 20), () {
+      if (!clock.isRunning) _events.addError(TimeoutException('No ready lane'));
+    });
     try {
-      _socket = await pending.timeout(
-        const Duration(seconds: 20),
-        onTimeout: () {
-          unawaited(
-            pending.then<void>((ws) {
-              ws.close();
-            }, onError: (_) {}),
-          );
-          throw TimeoutException('Connect timeout');
-        },
-      );
-      if (cancelled) return;
-      _input = StreamIterator(_socket!);
-      if (await _next() != 'ready') {
-        throw const FormatException('Invalid relay');
-      }
       if (source != null) {
         await _send(source);
-      } else {
-        if (manifest.isText) {
-          final text = await utf8.decoder.bind(_receive(0)).join();
-          if (cancelled) return;
-          await copyText(text);
-        } else {
-          await PasteFileTransfer.receiveBatch(
-            saveDir: await directory(),
-            entries: manifest.entries,
-            read: _receive,
-            isCancelled: () => cancelled,
-          );
-        }
-        // A final authenticated acknowledgement follows publication, never just receipt.
-        await _write([1], ack: true);
+        return const [];
       }
+      List<String> savedFiles = const [];
+      if (manifest.isText) {
+        final data = Uint8List(manifest.size);
+        await _receive(
+          (block, bytes) async =>
+              data.setRange(block.offset, block.offset + bytes.length, bytes),
+        );
+        if (cancelled) return const [];
+        await copyText(utf8.decode(data));
+      } else {
+        savedFiles = await PasteFileTransfer.receiveBatch(
+          saveDir: await directory(),
+          entries: manifest.entries,
+          isCancelled: () => cancelled,
+          receive: (outputs) => _receive((block, bytes) async {
+            final output = outputs[block.file];
+            await output.setPosition(block.offset);
+            await output.writeFrom(bytes);
+          }),
+        );
+      }
+      // Only a successful clipboard write or atomic batch publication commits.
+      final commit = await _seal(_finalAck, const [], ack: true);
+      for (final socket in _ready.values) {
+        socket.add(commit);
+      }
+      return savedFiles;
     } finally {
-      await _socket?.close();
+      _finished = true;
+      timer.cancel();
+      timeout.cancel();
+      unawaited(_events.close());
+      // Slow redundant lanes must not hold up a confirmed transfer.
+      await Future.wait(
+        _opened.values.map((socket) async {
+          try {
+            await socket.close().timeout(const Duration(seconds: 2));
+          } catch (_) {
+            // Cleanup must not replace a successful commit or the original error.
+          }
+        }),
+      );
     }
   }
 }

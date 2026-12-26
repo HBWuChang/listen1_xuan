@@ -101,7 +101,11 @@ extension _TransferUI on DeviceTransferController {
             const SizedBox(height: 12),
             Flexible(
               child: Obx(() {
-                if (!online.value) return const Text('正在连接 Supabase 实时服务…');
+                if (!_presence.online.value) {
+                  final error = _presence.failure.value;
+                  if (error == null) return const Text('正在连接 Supabase 实时服务…');
+                  return Text('Supabase 实时服务连接异常（$error），将自动重试。');
+                }
                 if (devices.isEmpty) {
                   return const Text('暂无其他在线设备。请在另一台设备上打开应用，并登录同一 Supabase 账号。');
                 }
@@ -120,6 +124,14 @@ extension _TransferUI on DeviceTransferController {
         ),
       ),
       actions: [
+        Obx(
+          () => TextButton(
+            onPressed: _presence.failure.value != null || _presence.online.value
+                ? _presence.ensureConnected
+                : null,
+            child: Text(_presence.failure.value == null ? '刷新' : '立即重试'),
+          ),
+        ),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
@@ -200,6 +212,24 @@ class DeviceTransferSettings extends StatelessWidget {
             title: const Text('未连接 WebSocket 时提示跨设备发送'),
             value: controller.promptEnabled.value,
             onChanged: controller.setPrompt,
+          ),
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('文件发送并发数'),
+          subtitle: const Text('默认 16 路，仅在本机发送文件或图片时生效'),
+          trailing: Obx(
+            () => DropdownButton<int>(
+              value: controller.parallelism.value,
+              menuMaxHeight: 320,
+              items: [
+                for (var n = 1; n <= DeviceTransfer.maxLanes; n++)
+                  DropdownMenuItem(value: n, child: Text('$n 路')),
+              ],
+              onChanged: (n) {
+                if (n != null) controller.setParallelism(n);
+              },
+            ),
           ),
         ),
         for (final text in [true, false])

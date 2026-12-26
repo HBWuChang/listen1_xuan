@@ -6,14 +6,16 @@ const reject = status => new Response(null, { status });
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    if (path === '/health') return new Response('listen1-transfer-v1');
+    if (path === '/health') return new Response('listen1-transfer-v2');
     const quota = path === '/quota' && request.method === 'GET';
-    if (!quota && path !== '/v1') return reject(404);
+    if (!quota && path !== '/v2') return reject(404);
     if (!quota && request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return reject(426);
     const authorization = request.headers.get('Authorization');
     const apikey = request.headers.get('apikey');
     const room = request.headers.get('X-Room');
     const role = request.headers.get('X-Role');
+    const lane = request.headers.get('X-Lane');
+    if (!quota && !/^(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(lane ?? '')) return reject(400);
     if (!authorization?.startsWith('Bearer ') || !apikey) return reject(401);
     if (!quota && (!/^[a-f0-9]{64}$/.test(room ?? '') || !['send','receive'].includes(role))) return reject(400);
     const user = await fetch(auth, {
@@ -27,8 +29,8 @@ export default {
       return Response.json(usage, { headers: { 'Cache-Control': 'no-store' } });
     }
     // Only the authenticated user id selects the object. No credentials in URLs or attachments.
-    return env.ROOMS.getByName(id).fetch('https://relay/v1', {
-      headers: { Upgrade: 'websocket', 'X-Room': room, 'X-Role': role }
+    return env.ROOMS.getByName(id).fetch('https://relay/v2', {
+      headers: { Upgrade: 'websocket', 'X-Room': room + ':' + lane, 'X-Role': role }
     });
   }
 };
@@ -55,7 +57,8 @@ export class AccountRelay extends DurableObject {
 
   flush(ws, state) {
     const now = Date.now();
-    this.report(state.units, state.role === 'send' ? now - state.since : 0);
+    // Exactly one sender meters wall time for this account, even after hibernation.
+    this.report(state.units, state.meter ? now - state.since : 0);
     state.units = 0;
     state.since = now;
     ws.serializeAttachment(state);
@@ -66,11 +69,12 @@ export class AccountRelay extends DurableObject {
     const role = request.headers.get('X-Role');
     const sockets = this.ctx.getWebSockets();
     const partners = this.ctx.getWebSockets(room);
-    if (sockets.length >= 8 || partners.length >= 2 ||
+    if (sockets.length >= 128 || partners.length >= 2 ||
         partners.some(ws => ws.deserializeAttachment().role === role)) return reject(409);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [room]);
-    server.serializeAttachment({ role, room, started: Date.now(), since: Date.now(), units: 20 });
+    const meter = role === 'send' && !sockets.some(ws => ws.deserializeAttachment().meter);
+    server.serializeAttachment({ role, room, meter, started: Date.now(), since: Date.now(), units: 20 });
     if (partners.length === 1) {
       partners[0].send('ready');
       server.send('ready');
@@ -88,8 +92,8 @@ export class AccountRelay extends DurableObject {
     if (state.units >= 400) this.flush(ws, state);
     else ws.serializeAttachment(state);
     const peer = this.ctx.getWebSockets(room).find(other => other !== ws);
-    if (!peer || !(data instanceof ArrayBuffer) || data.byteLength < 16 ||
-        data.byteLength > (role === 'send' ? 524288 + 16 : 64)) {
+    if (!peer || !(data instanceof ArrayBuffer) || data.byteLength < 20 ||
+        data.byteLength > (role === 'send' ? 262144 + 20 : 20)) {
       this.closeRoom(ws);
       return;
     }
@@ -98,7 +102,20 @@ export class AccountRelay extends DurableObject {
 
   closeRoom(ws) {
     const state = ws.deserializeAttachment();
-    if (state.units || state.role === 'send') this.flush(ws, state);
+    if (state.ended) return;
+    const metered = state.meter;
+    state.ended = true;
+    this.flush(ws, state);
+    if (metered) {
+      state.meter = false;
+      ws.serializeAttachment(state);
+      for (const candidate of this.ctx.getWebSockets()) {
+        const other = candidate.deserializeAttachment();
+        if (other.ended || other.role !== 'send' || candidate.readyState !== 1) continue;
+        candidate.serializeAttachment({ ...other, meter: true, since: Date.now() });
+        break;
+      }
+    }
     for (const socket of this.ctx.getWebSockets(state.room)) {
       socket.close(1000, 'ended');
     }

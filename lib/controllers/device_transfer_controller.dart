@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
@@ -13,6 +15,7 @@ import 'package:uuid/uuid.dart';
 import '../funcs.dart';
 import '../main.dart' show navigatorKey, supabaseKey;
 import '../services/device_transfer.dart';
+import '../services/transfer_presence.dart';
 import '../widgets/device_transfer_quota.dart';
 import '../widgets/transfer_toast_card.dart';
 import '../widgets/draggable_toast/draggable_toast.dart';
@@ -47,9 +50,11 @@ class _Job {
     this.peer,
     this.name,
     this.manifest, {
+    required int senderLanes,
     this.source,
     this.onSuccess,
-  });
+  }) : lanes = DeviceTransfer.lanesFor(manifest, senderLanes);
+  final int lanes;
   Timer? timer;
   SimpleKeyPair? pair;
   DeviceTransfer? transfer;
@@ -70,10 +75,29 @@ class DeviceTransferController extends GetxController {
   final textPolicy = ReceivePolicy.ask.obs, filePolicy = ReceivePolicy.ask.obs;
   final deviceName = ''.obs;
   final promptEnabled = true.obs;
-  final online = false.obs;
+  final parallelism = DeviceTransfer.defaultLanes.obs;
+
+  Future<void> setParallelism(int value) async {
+    final count = value.clamp(1, DeviceTransfer.maxLanes);
+    await _prefs.setInt('l1ft.parallelism', count);
+    parallelism.value = count;
+  }
+
+  late final _presence = TransferPresence(
+    create: _createChannel,
+    clearPeers: devices.clear,
+    payload: () => {
+      'name': deviceName.value,
+      'os': Platform.operatingSystem,
+      'text': textPolicy.value.name,
+      'files': filePolicy.value.name,
+    },
+  );
+  AppLifecycleListener? _lifecycle;
+  StreamSubscription<List<ConnectivityResult>>? _network;
   final devices = <_Data>[].obs;
   StreamSubscription<AuthState>? _auth;
-  RealtimeChannel? _channel;
+  RealtimeChannel? get _channel => _presence.channel;
   String? _user;
   _Job? _job;
   DraggableToastController? _prompt;
@@ -101,10 +125,22 @@ class DeviceTransferController extends GetxController {
     filePolicy.value = ReceivePolicy.parse(
       await _prefs.getString('l1ft.files'),
     );
+    parallelism.value =
+        (await _prefs.getInt('l1ft.parallelism') ?? DeviceTransfer.defaultLanes)
+            .clamp(1, DeviceTransfer.maxLanes);
     promptEnabled.value = await _prefs.getBool('l1ft.prompt') ?? true;
     await _ui.future;
     if (isClosed) return;
     _ready.complete();
+    _lifecycle = AppLifecycleListener(
+      onPause: _presence.pause,
+      onResume: _presence.resume,
+    );
+    _network = Connectivity().onConnectivityChanged.listen((states) {
+      if (states.any((state) => state != ConnectivityResult.none)) {
+        _presence.ensureConnected();
+      }
+    }, onError: (_) => debugPrint('[TransferPresence] 网络状态监听失败'));
     _auth = _client.auth.onAuthStateChange.listen(
       (_) {
         _syncAccount();
@@ -119,14 +155,14 @@ class DeviceTransferController extends GetxController {
   Future<void> setPolicy(bool text, ReceivePolicy mode) async {
     await _prefs.setString(text ? 'l1ft.text' : 'l1ft.files', mode.name);
     (text ? textPolicy : filePolicy).value = mode;
-    await _track();
+    _presence.updatePresence();
   }
 
   Future<void> rename(String name) async {
     if (name.trim().isEmpty) return;
     await _prefs.setString('l1ft.name', name.trim());
     deviceName.value = name.trim();
-    await _track();
+    _presence.updatePresence();
   }
 
   Future<void> setPrompt(bool value) async {
@@ -137,12 +173,14 @@ class DeviceTransferController extends GetxController {
 
   void _syncAccount() {
     final uid = _client.auth.currentUser?.id;
-    if (uid == _user) return;
-    if (_user != null) _reset();
+    if (_user != null && uid != _user) _reset();
     _user = uid;
-    if (uid == null) return;
+    _presence.setAccount(uid);
+  }
+
+  RealtimeChannel _createChannel(String uid) {
     final channel = _client.channel(
-      'l1ft:v1:$uid',
+      'l1ft:v2:$uid',
       opts: RealtimeChannelConfig(
         private: true,
         ack: true,
@@ -150,8 +188,7 @@ class DeviceTransferController extends GetxController {
         enabled: true,
       ),
     );
-    _channel = channel;
-    channel
+    return channel
         .onPresenceSync((_) {
           if (channel != _channel) return;
           final peers = <String, _Data>{};
@@ -172,31 +209,7 @@ class DeviceTransferController extends GetxController {
               _signal(payload is _Data ? payload : data);
             }
           },
-        )
-        .subscribe((status, error) {
-          if (channel != _channel) return;
-          online.value = status == RealtimeSubscribeStatus.subscribed;
-          if (online.value) {
-            _track();
-          } else {
-            devices.clear();
-          }
-        });
-  }
-
-  Future<void> _track() async {
-    final channel = _channel;
-    if (channel == null || !online.value) return;
-    try {
-      await channel.track({
-        'name': deviceName.value,
-        'os': Platform.operatingSystem,
-        'text': textPolicy.value.name,
-        'files': filePolicy.value.name,
-      });
-    } catch (_) {
-      if (channel == _channel) devices.clear();
-    }
+        );
   }
 
   Future<bool> _notify(
@@ -206,7 +219,7 @@ class DeviceTransferController extends GetxController {
   ]) async {
     final channel = _channel;
     if (channel == null ||
-        !online.value ||
+        !channel.canPush ||
         _client.auth.currentUser?.id != _user) {
       return false;
     }
@@ -247,6 +260,7 @@ class DeviceTransferController extends GetxController {
             peer['id'],
             peer['name'],
             TransferManifest.decode(data['manifest']),
+            senderLanes: data['lanes'] as int,
           );
         } catch (_) {
           return;
@@ -333,6 +347,7 @@ class DeviceTransferController extends GetxController {
             showInfoSnackbar('Supabase 账号尚未就绪', null);
             return;
           }
+          _presence.ensureConnected();
           final peer = await _pick(source.manifest);
           if (peer == null || uid != _user || _job != null) return;
           final job = _Job(
@@ -340,6 +355,7 @@ class DeviceTransferController extends GetxController {
             peer['id'],
             peer['name'],
             source.manifest,
+            senderLanes: parallelism.value,
             source: source,
             onSuccess: onSuccess,
           );
@@ -352,6 +368,7 @@ class DeviceTransferController extends GetxController {
             () => _cancel(job, '对方未响应'),
           );
           final ok = await _notify(job, 'offer', {
+            'lanes': job.lanes,
             'manifest': job.manifest.encode(),
             'key': publicKey,
           });
@@ -384,7 +401,10 @@ class DeviceTransferController extends GetxController {
     try {
       final publicKey = await _prepare(job);
       if (job != _job) return;
-      if (!await _notify(job, 'accept', {'key': publicKey})) {
+      if (!await _notify(job, 'accept', {
+        'key': publicKey,
+        'lanes': job.lanes,
+      })) {
         _finish(job, 'Supabase 确认接收失败');
         return;
       }
@@ -397,6 +417,7 @@ class DeviceTransferController extends GetxController {
   Future<void> _run(_Job job, String peerKey) async {
     if (!job.accepted || job != _job) return;
     job.message.value = '正在连接中转服务…';
+    final List<String> savedFiles;
     try {
       final keys = await TransferKeys.derive(
         job.pair!,
@@ -409,9 +430,10 @@ class DeviceTransferController extends GetxController {
       if (session == null || session.user.id != _user) {
         throw StateError('Signed out');
       }
-      final clock = Stopwatch()..start();
-      final transfer = DeviceTransfer(keys, job.manifest, (bytes, index) {
-        final speed = (bytes * 1000 / (clock.elapsedMilliseconds + 1)).round();
+      late final DeviceTransfer transfer;
+      transfer = DeviceTransfer(keys, job.manifest, (bytes, index) {
+        final speed = (bytes * 1000 / (transfer.clock.elapsedMilliseconds + 1))
+            .round();
         job.message.value =
             '${index + 1}/${job.manifest.entries.length} · ${_size(bytes)} / ${_size(job.manifest.size)} · ${_size(speed)}/s';
         job.fraction.value = job.manifest.size == 0
@@ -419,13 +441,15 @@ class DeviceTransferController extends GetxController {
             : bytes / job.manifest.size;
       });
       job.transfer = transfer;
-      await transfer.run(
-        connect: () => WebSocket.connect(
-          'wss://l1ft.040905.xyz/v1',
+      savedFiles = await transfer.run(
+        lanes: job.lanes,
+        connect: (lane) => WebSocket.connect(
+          'wss://l1ft.040905.xyz/v2',
           headers: {
             'Authorization': 'Bearer ${session.accessToken}',
             'apikey': supabaseKey,
             'X-Room': keys.room,
+            'X-Lane': lane.toString(),
             'X-Role': job.sending ? 'send' : 'receive',
           },
           compression: CompressionOptions.compressionOff,
@@ -450,6 +474,22 @@ class DeviceTransferController extends GetxController {
       );
     } catch (_) {
       _cancel(job, '跨设备传输未确认完成，请检查网络和存储空间');
+      return;
+    }
+
+    if (savedFiles.isEmpty) return;
+    try {
+      final box = navigatorKey.currentContext?.findRenderObject();
+      await SharePlus.instance.share(
+        ShareParams(
+          files: savedFiles.map((path) => XFile(path)).toList(),
+          sharePositionOrigin: box is RenderBox && box.hasSize
+              ? box.localToGlobal(Offset.zero) & box.size
+              : null,
+        ),
+      );
+    } catch (_) {
+      showWarningSnackbar('无法打开分享面板', '文件已保存至下载目录');
     }
   }
 
@@ -474,16 +514,14 @@ class DeviceTransferController extends GetxController {
     dismissPrompt();
     _job?.dispose();
     _job = null;
-    final old = _channel;
-    _channel = null;
-    if (old != null) _client.removeChannel(old);
-    devices.clear();
-    online.value = false;
+    _presence.setAccount(null);
     _seen.clear();
   }
 
   @override
   void onClose() {
+    _lifecycle?.dispose();
+    _network?.cancel();
     _auth?.cancel();
     _reset();
     super.onClose();

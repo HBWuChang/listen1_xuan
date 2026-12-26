@@ -159,11 +159,11 @@ class PasteFileTransfer {
     }
   }
 
-  /// Each authenticated stream must match the length approved by the user.
+  /// Stage out-of-order blocks, then publish the whole verified batch.
   static Future<List<String>> receiveBatch({
     required String saveDir,
     required List<({String name, int size})> entries,
-    required Stream<List<int>> Function(int index) read,
+    required Future<void> Function(List<RandomAccessFile> outputs) receive,
     required bool Function() isCancelled,
   }) async {
     final root = await Directory(
@@ -173,14 +173,22 @@ class PasteFileTransfer {
     _active.add(staging.path);
     try {
       final files = <(File, String)>[];
-      for (var i = 0; i < entries.length; i++) {
-        final name = _safeName(entries[i].name);
-        final file = File(p.join(staging.path, 'part-$i'));
-        final length = await _write(read(i), file, isCancelled);
-        if (length != entries[i].size) {
-          throw const FormatException('Incomplete transfer');
+      final outputs = <RandomAccessFile>[];
+      try {
+        for (var i = 0; i < entries.length; i++) {
+          _checkCancelled(isCancelled);
+          final file = File(p.join(staging.path, 'part-$i'));
+          files.add((file, _safeName(entries[i].name)));
+          outputs.add(await file.open(mode: FileMode.write));
         }
-        files.add((file, name));
+        await receive(outputs);
+        for (var i = 0; i < entries.length; i++) {
+          if (await outputs[i].length() != entries[i].size) {
+            throw const FormatException('Incomplete transfer');
+          }
+        }
+      } finally {
+        await Future.wait(outputs.map((output) => output.close()));
       }
       _checkCancelled(isCancelled);
       return _publish(files, saveDir);
