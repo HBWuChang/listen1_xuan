@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:listen1_xuan/services/device_transfer.dart';
+import 'package:listen1_xuan/services/device_transfer_worker.dart';
 import 'package:listen1_xuan/services/paste_file_transfer.dart';
 
 void main() {
@@ -23,6 +24,8 @@ void main() {
     int lanes = 1,
     bool Function(int lane, int seq, WebSocket peer, Uint8List data)? intercept,
     void Function(int bytes)? onSaved,
+    void Function(int bytes, int index, int elapsedMs)? onSent,
+    void Function(int bytes, int index, int elapsedMs)? onReceived,
     bool tamper = false,
     bool cancel = false,
   }) async {
@@ -30,7 +33,7 @@ void main() {
     final peers = <WebSocket>[];
     final rooms = <int, List<WebSocket>>{};
     server.listen((request) async {
-      final lane = int.parse(request.uri.pathSegments.first);
+      final lane = int.parse(request.headers.value('X-Lane')!);
       final socket = await WebSocketTransformer.upgrade(request);
       final room = rooms.putIfAbsent(lane, () => []);
       room.add(socket);
@@ -63,8 +66,7 @@ void main() {
         }
       }
     });
-    Future<WebSocket> connect(int lane) =>
-        WebSocket.connect('ws://127.0.0.1:${server.port}/$lane');
+    final url = 'ws://127.0.0.1:${server.port}/';
     final a = await X25519().newKeyPair(), b = await X25519().newKeyPair();
     final m = source.manifest;
     final parsed = TransferManifest.decode(m.encode());
@@ -81,38 +83,69 @@ void main() {
       parsed,
     );
     expect(x.room, y.room);
-    final sender = DeviceTransfer(
-      x,
-      m,
-      (_, index) {},
-      tailDelay: const Duration(milliseconds: 100),
-    );
-    late DeviceTransfer receiver;
-    receiver = DeviceTransfer(y, parsed, (count, index) {
-      onSaved?.call(count);
-      if (cancel) receiver.cancel();
-    });
+    final sender = DeviceTransferWorker();
+    final receiver = DeviceTransferWorker();
     Future<String> save() async => dir.path;
+    // Keep a direct receiver for the per-block deduplication assertion.
+    // All other cases exercise worker-to-worker transfers.
+    Future<List<String>> directReceiver() async {
+      final batch = await PasteFileBatch.create(dir.path, [
+        for (final entry in parsed.entries) entry.name,
+      ]);
+      late List<String> paths;
+      try {
+        await DeviceTransfer(y, parsed, (count, _) => onSaved!(count)).run(
+          lanes: lanes,
+          connect: (lane) =>
+              WebSocket.connect(url, headers: {'X-Lane': '$lane'}),
+          stagingPaths: batch.paths,
+          commit: (_) async {
+            paths = batch.publish();
+          },
+        );
+        return paths;
+      } finally {
+        await batch.dispose();
+      }
+    }
+
     try {
       final results = await Future.wait([
         sender.run(
+          keys: x,
+          manifest: m,
           lanes: lanes,
-          connect: connect,
+          url: url,
+          headers: const {},
           source: source,
           directory: save,
           copyText: (_) async => fail('unexpected'),
+          progress: onSent ?? (_, _, _) {},
+          tailDelay: const Duration(milliseconds: 100),
         ),
-        receiver.run(
-          lanes: lanes,
-          connect: connect,
-          directory: save,
-          copyText: copy ?? (_) async => fail('unexpected'),
-        ),
+        if (onSaved != null)
+          directReceiver()
+        else
+          receiver.run(
+            keys: y,
+            manifest: parsed,
+            lanes: lanes,
+            url: url,
+            headers: const {},
+            directory: save,
+            copyText: copy ?? (_) async => fail('unexpected'),
+            progress: (bytes, index, elapsed) {
+              onReceived?.call(bytes, index, elapsed);
+              if (cancel) receiver.cancel();
+            },
+          ),
       ]).timeout(const Duration(seconds: 15));
       expect(results.first, isEmpty);
       if (m.isText) expect(results.last, isEmpty);
       return results.last;
     } finally {
+      sender.cancel();
+      receiver.cancel();
       for (final peer in peers) {
         peer.close();
       }
@@ -231,6 +264,62 @@ void main() {
       expect(await File('${dir.path}/empty(1)').length(), 0);
     },
   );
+  test('workers throttle progress and deliver the final byte count', () async {
+    final data = Uint8List(DeviceTransfer.chunk * 20 + 31);
+    final sent = <(int, int)>[];
+    final received = <(int, int)>[];
+    await transfer(
+      TransferSource.memory('image', 'progress.png', data),
+      lanes: 4,
+      onSent: (bytes, _, elapsed) => sent.add((bytes, elapsed)),
+      onReceived: (bytes, _, elapsed) => received.add((bytes, elapsed)),
+    );
+    for (final updates in [sent, received]) {
+      expect(updates.first.$1, DeviceTransfer.chunk);
+      expect(updates.last.$1, data.length);
+      for (var i = 1; i < updates.length; i++) {
+        expect(updates[i].$1, greaterThan(updates[i - 1].$1));
+        if (i < updates.length - 1) {
+          expect(updates[i].$2 - updates[i - 1].$2, greaterThanOrEqualTo(100));
+        }
+      }
+    }
+  });
+
+  test('a competing download cannot be overwritten during commit', () async {
+    final existing = File('${dir.path}/shared.png');
+    final saved = await transfer(
+      TransferSource.memory('image', 'shared.png', [1, 2]),
+      onReceived: (_, _, _) => existing.writeAsBytesSync([3, 4]),
+    );
+    expect(await existing.readAsBytes(), [3, 4]);
+    expect(saved, ['${dir.path}/shared(1).png']);
+    expect(await File(saved.single).readAsBytes(), [1, 2]);
+  });
+
+  test(
+    'cancellation at the final block prevents publication and ACK',
+    () async {
+      final sent = <int>[];
+      await expectLater(
+        transfer(
+          TransferSource.memory('image', 'cancelled.png', [1]),
+          cancel: true,
+          onSent: (bytes, _, _) => sent.add(bytes),
+        ),
+        throwsA(isA<HttpException>()),
+      );
+      expect(sent, isEmpty);
+      expect(File('${dir.path}/cancelled.png').existsSync(), isFalse);
+      expect(
+        Directory(
+          '${dir.path}/${PasteFileTransfer.stagingDirectoryName}',
+        ).listSync(),
+        isEmpty,
+      );
+    },
+  );
+
   test('image uses a byte snapshot', () async {
     final bytes = Uint8List.fromList([1, 2, 3]);
     final source = TransferSource.memory('image', 'clip.png', bytes);

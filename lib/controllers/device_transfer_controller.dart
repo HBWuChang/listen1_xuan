@@ -15,6 +15,7 @@ import 'package:uuid/uuid.dart';
 import '../funcs.dart';
 import '../main.dart' show navigatorKey, supabaseKey;
 import '../services/device_transfer.dart';
+import '../services/device_transfer_worker.dart';
 import '../services/transfer_presence.dart';
 import '../widgets/device_transfer_quota.dart';
 import '../widgets/transfer_toast_card.dart';
@@ -57,7 +58,7 @@ class _Job {
   final int lanes;
   Timer? timer;
   SimpleKeyPair? pair;
-  DeviceTransfer? transfer;
+  DeviceTransferWorker? transfer;
   DraggableToastController? toast;
   bool accepted = false;
   bool get sending => source != null;
@@ -430,33 +431,30 @@ class DeviceTransferController extends GetxController {
       if (session == null || session.user.id != _user) {
         throw StateError('Signed out');
       }
-      late final DeviceTransfer transfer;
-      transfer = DeviceTransfer(keys, job.manifest, (bytes, index) {
-        final speed = (bytes * 1000 / (transfer.clock.elapsedMilliseconds + 1))
-            .round();
-        job.message.value =
-            '${index + 1}/${job.manifest.entries.length} · ${_size(bytes)} / ${_size(job.manifest.size)} · ${_size(speed)}/s';
-        job.fraction.value = job.manifest.size == 0
-            ? 1
-            : bytes / job.manifest.size;
-      });
+      final transfer = DeviceTransferWorker();
       job.transfer = transfer;
+      final size = job.manifest.size;
       savedFiles = await transfer.run(
+        keys: keys,
+        manifest: job.manifest,
         lanes: job.lanes,
-        connect: (lane) => WebSocket.connect(
-          'wss://l1ft.040905.xyz/v2',
-          headers: {
-            'Authorization': 'Bearer ${session.accessToken}',
-            'apikey': supabaseKey,
-            'X-Room': keys.room,
-            'X-Lane': lane.toString(),
-            'X-Role': job.sending ? 'send' : 'receive',
-          },
-          compression: CompressionOptions.compressionOff,
-        ),
+        url: 'wss://l1ft.040905.xyz/v2',
+        overrides: HttpOverrides.current,
+        headers: {
+          'Authorization': 'Bearer ${session.accessToken}',
+          'apikey': supabaseKey,
+          'X-Room': keys.room,
+          'X-Role': job.sending ? 'send' : 'receive',
+        },
         source: job.source,
         directory: getPasteFileDownloadDir,
         copyText: (text) => Clipboard.setData(ClipboardData(text: text)),
+        progress: (bytes, index, elapsedMs) {
+          final speed = (bytes * 1000 / (elapsedMs + 1)).round();
+          job.message.value =
+              '${index + 1}/${job.manifest.entries.length} · ${_size(bytes)} / ${_size(size)} · ${_size(speed)}/s';
+          job.fraction.value = size == 0 ? 1 : bytes / size;
+        },
       );
       if (job != _job || transfer.cancelled) return;
       if (job.sending && Get.isRegistered<ReceiveSharingIntentController>()) {

@@ -159,44 +159,6 @@ class PasteFileTransfer {
     }
   }
 
-  /// Stage out-of-order blocks, then publish the whole verified batch.
-  static Future<List<String>> receiveBatch({
-    required String saveDir,
-    required List<({String name, int size})> entries,
-    required Future<void> Function(List<RandomAccessFile> outputs) receive,
-    required bool Function() isCancelled,
-  }) async {
-    final root = await Directory(
-      p.join(saveDir, stagingDirectoryName),
-    ).create(recursive: true);
-    final staging = await root.createTemp('relay-');
-    _active.add(staging.path);
-    try {
-      final files = <(File, String)>[];
-      final outputs = <RandomAccessFile>[];
-      try {
-        for (var i = 0; i < entries.length; i++) {
-          _checkCancelled(isCancelled);
-          final file = File(p.join(staging.path, 'part-$i'));
-          files.add((file, _safeName(entries[i].name)));
-          outputs.add(await file.open(mode: FileMode.write));
-        }
-        await receive(outputs);
-        for (var i = 0; i < entries.length; i++) {
-          if (await outputs[i].length() != entries[i].size) {
-            throw const FormatException('Incomplete transfer');
-          }
-        }
-      } finally {
-        await Future.wait(outputs.map((output) => output.close()));
-      }
-      _checkCancelled(isCancelled);
-      return _publish(files, saveDir);
-    } finally {
-      await _deleteStaging(staging);
-    }
-  }
-
   static List<String> _publish(List<(File, String)> files, String saveDir) {
     final published = <String>[];
     try {
@@ -257,6 +219,35 @@ class PasteFileTransfer {
       _active.remove(directory.path);
     }
   }
+}
+
+/// The caller owns staging and publication. Only the temporary paths cross
+/// into the transfer isolate, so LAN and relay downloads share one name check.
+class PasteFileBatch {
+  final String _saveDir;
+  final Directory _staging;
+  final List<(File, String)> _files;
+
+  PasteFileBatch._(this._saveDir, this._staging, this._files);
+
+  static Future<PasteFileBatch> create(String saveDir, List<String> names) async {
+    final safeNames = names.map(PasteFileTransfer._safeName).toList();
+    final root = await Directory(
+      p.join(saveDir, PasteFileTransfer.stagingDirectoryName),
+    ).create(recursive: true);
+    final staging = await root.createTemp('relay-');
+    PasteFileTransfer._active.add(staging.path);
+    return PasteFileBatch._(saveDir, staging, [
+      for (var i = 0; i < safeNames.length; i++)
+        (File(p.join(staging.path, 'part-$i')), safeNames[i]),
+    ]);
+  }
+
+  List<String> get paths => [for (final (file, _) in _files) file.path];
+
+  List<String> publish() => PasteFileTransfer._publish(_files, _saveDir);
+
+  Future<void> dispose() => PasteFileTransfer._deleteStaging(_staging);
 }
 
 /// An owned clipboard-image snapshot. Replacing/stopping retires it; ongoing

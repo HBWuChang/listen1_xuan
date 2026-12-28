@@ -7,8 +7,6 @@ import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:path/path.dart' as p;
 
-import 'paste_file_transfer.dart';
-
 typedef TransferEntry = ({String name, int size});
 
 class TransferManifest {
@@ -367,13 +365,34 @@ class DeviceTransfer {
     }
   }
 
-  /// Returns the final local paths only for a successful file or image receipt.
-  Future<List<String>> run({
+  Future<void> _receiveFiles(List<String> paths) async {
+    final outputs = <RandomAccessFile>[];
+    try {
+      for (final path in paths) {
+        if (cancelled) throw const HttpException('Cancelled');
+        outputs.add(await File(path).open(mode: FileMode.write));
+      }
+      await _receive((block, bytes) async {
+        final output = outputs[block.file];
+        await output.setPosition(block.offset);
+        await output.writeFrom(bytes);
+      });
+      for (var i = 0; i < outputs.length; i++) {
+        if (await outputs[i].length() != manifest.entries[i].size) {
+          throw const FormatException('Incomplete transfer');
+        }
+      }
+    } finally {
+      await Future.wait(outputs.map((output) => output.close()));
+    }
+  }
+
+  Future<void> run({
     required Future<WebSocket> Function(int lane) connect,
     int lanes = defaultLanes,
     TransferSource? source,
-    required Future<String> Function() directory,
-    required Future<void> Function(String) copyText,
+    required List<String> stagingPaths,
+    required Future<void> Function(String? text) commit,
   }) async {
     if (_total >= _finalAck) throw const FormatException('Too many blocks');
     _remaining = lanesFor(manifest, lanes);
@@ -390,35 +409,26 @@ class DeviceTransfer {
     try {
       if (source != null) {
         await _send(source);
-        return const [];
+        return;
       }
-      List<String> savedFiles = const [];
+      String? text;
       if (manifest.isText) {
         final data = Uint8List(manifest.size);
         await _receive(
           (block, bytes) async =>
               data.setRange(block.offset, block.offset + bytes.length, bytes),
         );
-        if (cancelled) return const [];
-        await copyText(utf8.decode(data));
+        text = utf8.decode(data);
       } else {
-        savedFiles = await PasteFileTransfer.receiveBatch(
-          saveDir: await directory(),
-          entries: manifest.entries,
-          isCancelled: () => cancelled,
-          receive: (outputs) => _receive((block, bytes) async {
-            final output = outputs[block.file];
-            await output.setPosition(block.offset);
-            await output.writeFrom(bytes);
-          }),
-        );
+        await _receiveFiles(stagingPaths);
       }
-      // Only a successful clipboard write or atomic batch publication commits.
-      final commit = await _seal(_finalAck, const [], ack: true);
+      if (cancelled) throw const HttpException('Cancelled');
+      // Wait for the caller to publish the whole batch or write the clipboard.
+      await commit(text);
+      final ack = await _seal(_finalAck, const [], ack: true);
       for (final socket in _ready.values) {
-        socket.add(commit);
+        socket.add(ack);
       }
-      return savedFiles;
     } finally {
       _finished = true;
       timer.cancel();
