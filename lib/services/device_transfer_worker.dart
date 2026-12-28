@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'device_transfer.dart';
 import 'paste_file_transfer.dart';
 
+
 // Keep the spawn payload independent of controllers, plugin objects and sockets.
 // File sources contain paths only. An in-memory snapshot is copied once.
 typedef _Request = ({
