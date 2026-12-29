@@ -207,52 +207,40 @@ Widget buildPreviousButton() {
   );
 }
 
-GlobalKey _playButtonKey = GlobalKey();
 // 播放/暂停按钮
 Widget buildPlayPauseButton(double expandProgress) {
   return Stack(
     children: [
       Positioned.fill(
-        child: AnimatedOpacity(
-          opacity: expandProgress < 0.5 ? 1.0 : 0.0,
-          duration: Duration(milliseconds: 200),
-          child: StreamBuilder<MediaState>(
-            stream: _mediaStateStream,
-            builder: (context, snapshot) {
-              final mediaState = snapshot.data;
-              final duration =
-                  mediaState?.duration.inMilliseconds.toDouble() ?? 0.0;
-              double? progress;
-              if (!(duration <= 0)) {
-                final position =
-                    mediaState?.position.inMilliseconds.toDouble() ?? 0.0;
-                progress = (position / duration).clamp(0.0, 1.0);
-              }
-
-              // 使用 AnimatedBuilder 监听旋转动画控制器
-              return AnimatedBuilder(
-                animation: _playController.playVPlayBtnProcessController,
-                builder: (context, child) {
-                  // 应用选中的曲线
-                  final curvedValue = _playController
-                      .playButtonRotationCurveValue
-                      .transform(
-                        _playController.playVPlayBtnProcessController.value,
-                      );
-
-                  return Transform.rotate(
-                    angle: curvedValue * 2 * pi,
-                    child: Obx(
-                      () => MotorCircularProgressIndicator(
-                        key: _playButtonKey,
-                        strokeWidth: 4.w,
-                        value: _playController.loading ? null : progress,
-                      ),
+        child: Obx(
+          () => PlayButtonRotation(
+            visible: expandProgress < 0.5,
+            running: _playController.isplaying.value &&
+                !Get.find<ThemeController>().disSomeEffect,
+            duration: Duration(
+              milliseconds: Get.find<SettingsController>().playVPlayBtnProcessControllerDuration,
+            ),
+            curve: CurveUtils.getCurveByName(_playController.playButtonRotationCurve.value),
+            // Keep position updates out of the rotation's Obx subscription.
+            child: Builder(
+              builder: (_) => StreamBuilder<MediaState>(
+                stream: _mediaStateStream,
+                initialData: _playController.mediaState.value,
+                builder: (context, snapshot) {
+                  final state = snapshot.data;
+                  final duration = state?.duration.inMilliseconds ?? 0;
+                  final progress = duration > 0
+                      ? (state!.position.inMilliseconds / duration).clamp(0.0, 1.0)
+                      : null;
+                  return Obx(
+                    () => MotorCircularProgressIndicator(
+                      strokeWidth: 4.w,
+                      value: _playController.loading ? null : progress,
                     ),
                   );
                 },
-              );
-            },
+              ),
+            ),
           ),
         ),
       ),
@@ -419,7 +407,8 @@ Widget get _positionSlider => StreamBuilder<MediaState>(
                           height: 60.w,
                           amplitude: 8.w,
                           velocity: 1800.0,
-                          paused: mediaState?.playing == false,
+                          paused: mediaState?.playing != true ||
+                              Get.find<ThemeController>().disSomeEffect,
                           transitionOnChange: false,
                           thumbWidth: 8.w,
                           value:

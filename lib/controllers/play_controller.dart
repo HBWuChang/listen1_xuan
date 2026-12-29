@@ -28,7 +28,6 @@ import 'package:rxdart/rxdart.dart' as rxdart;
 import '../global_settings_animations.dart';
 import '../models/MediaState.dart';
 import '../models/SongReplaceSettings.dart';
-import '../utils/curve_utils.dart';
 import '../utils/play_sheet_offsets.dart';
 import 'lyric_controller.dart';
 import 'routeController.dart';
@@ -40,8 +39,7 @@ import 'package:windows_taskbar/windows_taskbar.dart';
 import '../play.dart'; // 导入 safeCallWindowsTaskbar
 import '../provider/loweb.dart';
 
-class PlayController extends GetxController
-    with GetSingleTickerProviderStateMixin {
+class PlayController extends GetxController {
   // late AndroidEqualizer equalizer;
   static const String nowPlayingTrackIdKey = 'nowplaying_track_id';
   static const String nowPlayingTrackKey = 'nowplaying_track';
@@ -455,8 +453,6 @@ class PlayController extends GetxController
       // gapless-audio=yes 让 mpv 在参数变化时也复用同一个音频输出。
       unawaited(_configureIosKeepAudioOutput());
     }
-    // 初始化播放按钮旋转动画控制器
-    playVPlayBtnProcessControllerInit();
     // androidEQEnabled =
     //     Get.find<SettingsController>().settings[androidEQEnabledKey] ?? false;
     // if (!isAndroid || !androidEQEnabled) {
@@ -524,25 +520,8 @@ class PlayController extends GetxController
         );
       }, time: Duration(milliseconds: 500));
     }
-    // 监听 isplaying 状态
-    ever(isplaying, (playing) {
-      try {
-        if (playing) {
-          // 开始旋转
-          if (!playVPlayBtnProcessController.isAnimating) {
-            playVPlayBtnProcessController.repeat();
-          }
-        } else {
-          // 停止旋转
-          playVPlayBtnProcessController.stop();
-        }
-      } catch (e) {
-        logger.e("播放按钮旋转动画错误：$e");
-      }
-    });
     ever(playButtonRotationCurve, (curveName) {
       try {
-        playButtonRotationCurveValue = CurveUtils.getCurveByName(curveName);
         settingsController.settings[SettingsController
                 .playButtonRotationCurveKey] =
             curveName;
@@ -673,7 +652,6 @@ class PlayController extends GetxController
   @override
   void onClose() {
     FlutterVolumeController.removeListener();
-    playVPlayBtnProcessController.dispose();
     music_player.dispose();
     super.onClose();
   }
@@ -1219,21 +1197,9 @@ class PlayController extends GetxController
   }
 
   SettingsController settingsController = Get.find<SettingsController>();
-  late AnimationController playVPlayBtnProcessController;
 
   // 播放按钮旋转曲线（默认为正弦缓入）
   final playButtonRotationCurve = 'easeInSine'.obs;
-  Curve playButtonRotationCurveValue = CurveUtils.getCurveByName('easeInSine');
-
-  void playVPlayBtnProcessControllerInit() {
-    playVPlayBtnProcessController = AnimationController(
-      vsync: this, // 使用 GetSingleTickerProviderStateMixin 提供的 vsync
-      duration: Duration(
-        milliseconds: settingsController.playVPlayBtnProcessControllerDuration,
-      ),
-    )..repeat(); // 无限循环旋转
-  }
-
   RxBool showPlayVInlineLyricOp = false.obs;
   RxBool showPlayVInlineLyricVisible = false.obs;
   final sheetExpandRatio = 0.0.obs; // 展开比例 0.0-1.0

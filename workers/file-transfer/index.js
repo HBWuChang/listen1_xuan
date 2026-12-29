@@ -8,14 +8,31 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === '/health') return new Response('listen1-transfer-v2');
     const quota = path === '/quota' && request.method === 'GET';
-    if (!quota && path !== '/v2') return reject(404);
-    if (!quota && request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return reject(426);
+    const ticket = path === '/v2/ticket' && request.method === 'POST';
+    const web = path === '/v2/web';
+    if (!quota && !ticket && !web && path !== '/v2') return reject(404);
+    if ((ticket || web) && request.headers.get('Origin') !== new URL(request.url).origin) {
+      return reject(403);
+    }
+    if (!quota && !ticket && request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return reject(426);
+    if (web) {
+      // Only a short-lived ticket travels in the subprotocol, never a JWT.
+      const protocols = request.headers.get('Sec-WebSocket-Protocol') ?? '';
+      const match = /^l1ft, *t\.([a-f0-9-]{36})\.([a-f0-9-]{36})\.([0-9]|[1-5][0-9]|6[0-3])$/.exec(protocols);
+      if (!match) return reject(400);
+      const [, uid, token, channel] = match;
+      return env.ROOMS.getByName(uid).fetch('https://relay/web', {
+        headers: { Upgrade: 'websocket', 'X-Ticket': token, 'X-Lane': channel }
+      });
+    }
     const authorization = request.headers.get('Authorization');
     const apikey = request.headers.get('apikey');
     const room = request.headers.get('X-Room');
     const role = request.headers.get('X-Role');
     const lane = request.headers.get('X-Lane');
-    if (!quota && !/^(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(lane ?? '')) return reject(400);
+    const count = request.headers.get('X-Lanes');
+    if (ticket && !/^(?:[1-9]|[1-5][0-9]|6[0-4])$/.test(count ?? '')) return reject(400);
+    if (!quota && !ticket && !/^(?:[0-9]|[1-5][0-9]|6[0-3])$/.test(lane ?? '')) return reject(400);
     if (!authorization?.startsWith('Bearer ') || !apikey) return reject(401);
     if (!quota && (!/^[a-f0-9]{64}$/.test(room ?? '') || !['send','receive'].includes(role))) return reject(400);
     const user = await fetch(auth, {
@@ -24,6 +41,12 @@ export default {
     if (!user.ok) return reject(user.status >= 500 ? 503 : 401);
     const { id, is_anonymous, role: userRole } = await user.json();
     if (!id || is_anonymous || userRole !== 'authenticated') return reject(403);
+    if (ticket) {
+      const token = await env.ROOMS.getByName(id).issue(room, role, Number(count));
+      if (!token) return reject(429);
+      return Response.json({ ticket: 't.' + id + '.' + token },
+        { headers: { 'Cache-Control': 'no-store' } });
+    }
     if (quota) {
       const usage = await env.ROOMS.getByName('usage-v1').usage(0, 0);
       return Response.json(usage, { headers: { 'Cache-Control': 'no-store' } });
@@ -64,9 +87,43 @@ export class AccountRelay extends DurableObject {
     ws.serializeAttachment(state);
   }
 
+  // A browser cannot set arbitrary WebSocket headers. Authorize the batch
+  // once over HTTPS and consume each allowed lane atomically in this object.
+  async issue(room, role, count) {
+    const token = crypto.randomUUID();
+    const tickets = await this.ctx.storage.list({ prefix: 'ticket:', limit: 16 });
+    if (tickets.size >= 16) return null;
+    await this.ctx.storage.put('ticket:' + token, {
+      room, role, count, used: [], expires: Date.now() + 30000
+    });
+    if (await this.ctx.storage.getAlarm() === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 60000);
+    }
+    this.report(20);
+    return token;
+  }
+
+  async consume(token, lane) {
+    return this.ctx.storage.transaction(async txn => {
+      const key = 'ticket:' + token;
+      const t = await txn.get(key);
+      if (!t || t.expires <= Date.now() || lane >= t.count || t.used.includes(lane)) return null;
+      t.used.push(lane);
+      if (t.used.length === t.count) await txn.delete(key);
+      else await txn.put(key, t);
+      return { room: t.room + ':' + lane, role: t.role };
+    });
+  }
+
   async fetch(request) {
-    const room = request.headers.get('X-Room');
-    const role = request.headers.get('X-Role');
+    let room = request.headers.get('X-Room');
+    let role = request.headers.get('X-Role');
+    const web = new URL(request.url).pathname === '/web';
+    if (web) {
+      const entry = await this.consume(request.headers.get('X-Ticket'), Number(request.headers.get('X-Lane')));
+      if (!entry) return reject(403);
+      ({ room, role } = entry);
+    }
     const sockets = this.ctx.getWebSockets();
     const partners = this.ctx.getWebSockets(room);
     if (sockets.length >= 128 || partners.length >= 2 ||
@@ -82,7 +139,10 @@ export class AccountRelay extends DurableObject {
     if (await this.ctx.storage.getAlarm() === null) {
       await this.ctx.storage.setAlarm(Date.now() + 60000);
     }
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, {
+      status: 101, webSocket: client,
+      headers: web ? { 'Sec-WebSocket-Protocol': 'l1ft' } : {}
+    });
   }
 
   webSocketMessage(ws, data) {
@@ -134,6 +194,11 @@ export class AccountRelay extends DurableObject {
         this.closeRoom(ws);
       }
     }
-    if (sockets.length) await this.ctx.storage.setAlarm(Date.now() + 60000);
+    const tickets = await this.ctx.storage.list({ prefix: 'ticket:' });
+    const expired = [...tickets].filter(([, t]) => t.expires <= Date.now()).map(([key]) => key);
+    if (expired.length) await this.ctx.storage.delete(expired);
+    if (sockets.length || tickets.size > expired.length) {
+      await this.ctx.storage.setAlarm(Date.now() + 60000);
+    }
   }
 }

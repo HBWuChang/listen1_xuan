@@ -29,6 +29,10 @@ dependencies:
   uuid: ^4.5.1
   crypto: ^3.0.1
   cryptography: ^2.9.0
+  l1ft_core:
+    git:
+      url: https://github.com/HBWuChang/l1ft_core.git
+      ref: 54b9bb16c889f3b5f33235290cf6ea73ace3d741
   html: ^0.15.0
   marquee: ^2.3.0
   audioplayers: 6.5.1

@@ -475,6 +475,8 @@ class _MyHomePageState extends State<MyHomePage>
     trayManager.addListener(this);
     homeController.updatePageControllers();
     if (isDesktop) {
+      Get.find<ThemeController>().desktopLifecycle.value =
+          WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
       _initTrayManager();
       init_hotkeys();
       windowManager.addListener(this);
@@ -498,8 +500,7 @@ class _MyHomePageState extends State<MyHomePage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (isDesktop) {
-      Get.find<ThemeController>().stateAppLifecycleStateResumed.value =
-          state == AppLifecycleState.resumed;
+      Get.find<ThemeController>().desktopLifecycle.value = state;
       return;
     }
     if (state == AppLifecycleState.resumed) {

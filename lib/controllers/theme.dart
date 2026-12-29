@@ -11,6 +11,7 @@ import 'package:listen1_xuan/widgets/ext/ext_widget.dart';
 import '../global_settings_animations.dart';
 import '../packages/circular_theme_reveal/src/circular_theme_reveal_overlay.dart';
 import 'settings_controller.dart';
+import 'desktop_effects.dart';
 import 'package:material_color_utilities/material_color_utilities.dart';
 
 class ThemeController extends GetxController {
@@ -25,10 +26,11 @@ class ThemeController extends GetxController {
   ThemeData get darkTheme => _darkTheme.value;
   late final Future<void> initialization;
 
-  RxBool stateAppLifecycleStateResumed = true.obs;
-  bool get disSomeEffect =>
-      (!stateAppLifecycleStateResumed.value) &&
-      Get.find<SettingsController>().disableSomeEffectWhenInactive;
+  final desktopLifecycle = AppLifecycleState.resumed.obs;
+  bool get disSomeEffect => disableDesktopEffects(
+    desktopLifecycle.value,
+    Get.find<SettingsController>().disableSomeEffectWhenInactive,
+  );
 
   // Windows主题变化监听的MethodChannel
   static const MethodChannel _themeChannel = MethodChannel('theme_monitor');
