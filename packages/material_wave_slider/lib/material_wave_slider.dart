@@ -1,5 +1,16 @@
 import 'dart:math';
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
+
+/// Rendering backend for the active track only.
+enum WaveRenderMode {
+  /// Use the fragment shader, with the cached path as a loading/error fallback.
+  shader,
+
+  /// Always use the cached sine path.
+  path,
+}
 
 /// {@template material_wave_slider}
 ///
@@ -39,6 +50,9 @@ class MaterialWaveSlider extends StatefulWidget {
   /// Whether the wave is currently paused.
   final bool paused;
 
+  /// The rendering backend does not affect gestures or animation timing.
+  final WaveRenderMode renderMode;
+
   /// The [Curve] of the amplitude change transition.
   final Curve transitionCurve;
 
@@ -66,6 +80,7 @@ class MaterialWaveSlider extends StatefulWidget {
     this.height = 48.0,
     this.velocity = 2600.0,
     this.paused = false,
+    this.renderMode = WaveRenderMode.shader,
     this.amplitude,
     this.transitionCurve = Curves.easeInOut,
     this.transitionDuration = const Duration(milliseconds: 200),
@@ -89,7 +104,7 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
   // This means:
   //
   // * Running the wave does NOT rebuild any widget, it only repaints one
-  //   [RepaintBoundary] with a cached [Path].
+  //   [RepaintBoundary] with a shader or cached [Path].
   // * The number of widgets / render objects does NOT depend on the width of
   //   the slider (the previous implementation created one [CustomPaint] per
   //   wavelength, i.e. hundreds of them across the viewport).
@@ -115,6 +130,33 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
 
   /// Reuses the [Path] of the wave in between frames & rebuilds.
   final _WavePathCache _pathCache = _WavePathCache();
+
+  // Share the compiled program, but never the mutable uniforms of a slider.
+  static ui.FragmentProgram? _program;
+  ui.FragmentShader? _shader;
+
+  Future<void> _loadShader() async {
+    if (widget.renderMode == WaveRenderMode.path || _shader != null) return;
+    try {
+      final ready = _program;
+      if (ready != null) {
+        _shader = ready.fragmentShader();
+        return;
+      }
+      final program = await ui.FragmentProgram.fromAsset(
+        'packages/material_wave_slider/shaders/wave.frag',
+      );
+      _program = program;
+      if (!mounted || widget.renderMode == WaveRenderMode.path || _shader != null) {
+        return;
+      }
+      _shader = program.fragmentShader();
+    } catch (error) {
+      debugPrint('MaterialWaveSlider: using cached path ($error)');
+      return;
+    }
+    setState(() {});
+  }
 
   // --------------------------------------------------
 
@@ -243,6 +285,7 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
       duration: _phaseDuration,
     );
     _repaint = Listenable.merge([_phaseController, _amplitude]);
+    _loadShader();
     if (!_paused) {
       _phaseController.repeat();
     }
@@ -251,6 +294,9 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
   @override
   void didUpdateWidget(covariant MaterialWaveSlider oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.renderMode != oldWidget.renderMode) {
+      _loadShader();
+    }
     if (widget.paused != oldWidget.paused) {
       if (widget.paused) {
         pause();
@@ -279,6 +325,7 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
 
   @override
   void dispose() {
+    _shader?.dispose();
     _amplitude.dispose();
     _amplitudeController.dispose();
     _phaseController.dispose();
@@ -312,6 +359,7 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
     final Color activeTrackColor = sliderTheme.activeTrackColor!;
     final Color inactiveTrackColor = sliderTheme.inactiveTrackColor!;
     final Color thumbColor = sliderTheme.thumbColor!;
+    final pixel = 1.0 / (MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0);
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -339,6 +387,8 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
                     child: RepaintBoundary(
                       child: CustomPaint(
                         painter: _WaveTrackPainter(
+                          shader: widget.renderMode == WaveRenderMode.shader ? _shader : null,
+                          pixel: pixel,
                           color: activeTrackColor,
                           phase: _phaseController,
                           amplitude: _amplitude,
@@ -390,13 +440,12 @@ class MaterialWaveSliderState extends State<MaterialWaveSlider> with TickerProvi
 
 /// Paints the active part of [MaterialWaveSlider] as a repeating sine wave.
 ///
-/// The wave is a single [Path] which is computed only when its shape changes
-/// (amplitude, size, stroke width). Moving the wave is a pure horizontal
-/// translation of that path, driven by the [Animation]s passed to the painter
-/// through [CustomPainter.repaint], i.e. the widget tree is never rebuilt while
-/// the wave is animating.
+/// Both backends follow the same phase and amplitude via [CustomPainter.repaint].
+/// Only the fallback needs to sample and cache a [Path].
 class _WaveTrackPainter extends CustomPainter {
   _WaveTrackPainter({
+    required this.shader,
+    required this.pixel,
     required this.color,
     required this.phase,
     required this.amplitude,
@@ -409,6 +458,9 @@ class _WaveTrackPainter extends CustomPainter {
     required Listenable repaint,
   })  : _pathCache = pathCache,
         super(repaint: repaint);
+
+  final ui.FragmentShader? shader;
+  final double pixel;
 
   /// The color of the wave.
   final Color color;
@@ -440,23 +492,58 @@ class _WaveTrackPainter extends CustomPainter {
     ..strokeCap = StrokeCap.butt
     ..style = PaintingStyle.stroke;
 
+  late final Paint _shaderPaint = Paint()..shader = shader;
+
+  void _paintShader(Canvas canvas, Size size, double width, double waveHeight) {
+    final center = size.height * 0.5;
+    final halfWidth = strokeWidth * 0.5;
+    // Only shade the played section and the band swept by the stroke.
+    final extent = min(center, waveHeight.abs() + halfWidth + pixel);
+    shader!
+      ..setFloat(0, color.r)
+      ..setFloat(1, color.g)
+      ..setFloat(2, color.b)
+      ..setFloat(3, color.a)
+      ..setFloat(4, center)
+      ..setFloat(5, 2.0 * pi / wavelength)
+      ..setFloat(6, 2.0 * pi * phase.value)
+      ..setFloat(7, waveHeight)
+      ..setFloat(8, halfWidth)
+      ..setFloat(9, pixel);
+    canvas.drawRect(
+      Rect.fromLTRB(0, center - extent, width, center + extent),
+      _shaderPaint,
+    );
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final clipWidth = size.width * percent;
     if (clipWidth <= 0.0 || size.height <= 0.0) return;
 
+    final waveHeight = maxAmplitude * amplitude.value;
+    if (shader != null && waveHeight != 0.0 && strokeWidth > 0.0) {
+      _paintShader(canvas, size, clipWidth, waveHeight);
+      return;
+    }
+
+    _paint
+      ..color = color
+      ..strokeWidth = strokeWidth;
+    if (waveHeight == 0.0) {
+      final center = size.height / 2.0;
+      canvas.drawLine(Offset(0, center), Offset(clipWidth, center), _paint);
+      return;
+    }
+
     final shift = wavelength * phase.value;
     final path = _pathCache.pathFor(
-      amplitude: maxAmplitude * amplitude.value,
+      amplitude: waveHeight,
       delta: delta,
       wavelength: wavelength,
       width: size.width,
       height: size.height,
     );
-
-    _paint
-      ..color = color
-      ..strokeWidth = strokeWidth;
 
     canvas.save();
     canvas.clipRect(Rect.fromLTWH(0.0, 0.0, clipWidth, size.height));
@@ -471,7 +558,9 @@ class _WaveTrackPainter extends CustomPainter {
   bool shouldRepaint(covariant _WaveTrackPainter oldDelegate) {
     // The animation values are intentionally not compared here, they are
     // delivered through `repaint`.
-    return color != oldDelegate.color ||
+    return shader != oldDelegate.shader ||
+        pixel != oldDelegate.pixel ||
+        color != oldDelegate.color ||
         maxAmplitude != oldDelegate.maxAmplitude ||
         wavelength != oldDelegate.wavelength ||
         delta != oldDelegate.delta ||
