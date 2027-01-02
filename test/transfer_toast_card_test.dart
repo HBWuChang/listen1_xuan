@@ -1,10 +1,61 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:listen1_xuan/services/device_transfer_worker.dart';
 import 'package:listen1_xuan/widgets/draggable_toast/draggable_toast.dart';
+import 'package:listen1_xuan/widgets/segmented_download_progress_indicator.dart';
 import 'package:listen1_xuan/widgets/transfer_toast_card.dart';
 import 'package:listen1_xuan/widgets/motor_progress_indicator_xuan.dart';
 
 void main() {
+  testWidgets(
+    'transfer bar preserves gaps and falls back for waiting and text',
+    (tester) async {
+      Future<void> show(DeviceTransferProgress? progress) => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: TransferProgressBar(progress: progress)),
+        ),
+      );
+
+      final linear = find.byType(LinearProgressIndicator);
+      await show(null);
+      expect(tester.widget<LinearProgressIndicator>(linear).value, isNull);
+      final height = tester.getSize(linear).height;
+      await show(
+        const DeviceTransferProgress(
+          bytes: 30,
+          total: 100,
+          index: 1,
+          elapsedMs: 100,
+          ranges: [
+            (start: 0, endExclusive: 10),
+            (start: 80, endExclusive: 100),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      final bar = find.byType(SegmentedDownloadProgressIndicator);
+      final widget = tester.widget<SegmentedDownloadProgressIndicator>(bar);
+      expect(tester.getSize(bar).height, height);
+      expect(widget.renderMode, DownloadRenderMode.shader);
+      expect(widget.progress.fraction, 0.3);
+      expect(
+        widget.progress.ranges!.map(
+          (r) => (r.start, r.endExclusive, r.received),
+        ),
+        [(0, 10, 10), (80, 100, 20)],
+      );
+      await show(
+        const DeviceTransferProgress(
+          bytes: 30,
+          total: 100,
+          index: 0,
+          elapsedMs: 100,
+        ),
+      );
+      expect(tester.widget<LinearProgressIndicator>(linear).value, 0.3);
+    },
+  );
+
   testWidgets('collapsed transfer ring tracks progress around the same icon', (
     tester,
   ) async {
@@ -79,7 +130,15 @@ void main() {
         home: Scaffold(
           body: DraggableMotorToast(
             builder: (_, _) => TransferToastCard('接收自 Android', [
-              const LinearProgressIndicator(value: 0.5),
+              const TransferProgressBar(
+                progress: DeviceTransferProgress(
+                  bytes: 50,
+                  total: 100,
+                  index: 0,
+                  elapsedMs: 100,
+                  ranges: [(start: 50, endExclusive: 100)],
+                ),
+              ),
               const SizedBox(height: 6),
               ValueListenableBuilder<String>(
                 valueListenable: message,

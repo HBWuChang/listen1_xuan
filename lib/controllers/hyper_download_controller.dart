@@ -4,14 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:xuan_downloader/xuan_downloader.dart';
 import 'package:listen1_xuan/widgets/ext/ext_widget.dart';
+import 'package:listen1_xuan/widgets/segmented_download_progress_indicator.dart';
 
 class HyperDownloadController extends GetxController {
   final isDownloading = false.obs;
-  final downloadProgress = 0.0.obs;
-  final downloadSpeed = 0.0.obs;
-  final remainTime = 0.0.obs;
-  final currentCount = 0.obs;
-  final totalCount = 0.obs;
+  static const _initial = DownloadProgress(0, -1, 0);
+  final progress = _initial.obs;
   DownloadTask? _task;
 
   Future<void> downloadFile({
@@ -29,21 +27,15 @@ class HyperDownloadController extends GetxController {
     }
     final task = DownloadTask(
       concurrency: Platform.numberOfProcessors.clamp(2, 8),
+      trackRanges: showDialog,
       onProgress: (info) {
-        downloadProgress.value = info.fraction;
-        downloadSpeed.value = info.bytesPerSecond;
-        remainTime.value = info.remainingSeconds;
-        currentCount.value = info.received;
-        totalCount.value = info.total;
+        progress.value = info;
         onProgress?.call(info);
       },
     );
     _task = task;
     isDownloading.value = true;
-    downloadProgress.value = downloadSpeed.value = 0;
-    remainTime.value = -1;
-    currentCount.value = 0;
-    totalCount.value = -1;
+    progress.value = _initial;
     if (showDialog) _showDownloadDialog();
     try {
       final source = Uri.parse(url);
@@ -80,32 +72,29 @@ class HyperDownloadController extends GetxController {
       barrierDismissible: false,
       AlertDialog(
         title: const Text('文件下载中'),
-        content: Obx(
-          () => SingleChildScrollView(
-            child: Column(
+        content: SingleChildScrollView(
+          child: Obx(() {
+            final info = progress.value;
+            return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                LinearProgressIndicator(
-                  value: totalCount.value > 0 ? downloadProgress.value : null,
-                ),
+                SegmentedDownloadProgressIndicator(progress: info),
                 16.sbh,
-                if (totalCount.value > 0)
-                  Text(
-                    '进度: ${(downloadProgress.value * 100).toStringAsFixed(2)}%',
-                  ),
+                if (info.total > 0)
+                  Text('进度: ${(info.fraction * 100).toStringAsFixed(2)}%'),
                 8.sbh,
-                Text('速度: ${_formatSpeed(downloadSpeed.value)}'),
+                Text('速度: ${_formatSpeed(info.bytesPerSecond)}'),
                 8.sbh,
-                Text('剩余时间: ${_formatTime(remainTime.value)}'),
+                Text('剩余时间: ${_formatTime(info.remainingSeconds)}'),
                 8.sbh,
                 Text(
-                  totalCount.value > 0
-                      ? '已下载: ${currentCount.value} / ${totalCount.value}'
-                      : '已下载: ${currentCount.value} B',
+                  info.total > 0
+                      ? '已下载: ${info.received} / ${info.total}'
+                      : '已下载: ${info.received} B',
                 ),
               ],
-            ),
-          ),
+            );
+          }),
         ),
         actions: [
           TextButton(onPressed: cancelDownload, child: const Text('取消')),
@@ -150,7 +139,7 @@ class HyperDownloadController extends GetxController {
     } else if (minutes > 0) {
       return '$minutes分$secs秒';
     } else {
-      return '${secs}秒';
+      return '$secs秒';
     }
   }
 

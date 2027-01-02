@@ -6,7 +6,7 @@ import 'package:l1ft_core/l1ft_core.dart';
 import 'package:path/path.dart' as p;
 
 export 'package:l1ft_core/l1ft_core.dart'
-    show TransferEntry, TransferKeys, TransferManifest;
+    show TransferBlock, TransferEntry, TransferKeys, TransferManifest;
 
 class TransferSource {
   final TransferManifest manifest;
@@ -41,7 +41,13 @@ class DeviceTransfer extends TransferEngine {
   static int lanesFor(TransferManifest m, int requested) =>
       TransferEngine.lanesFor(m, requested);
 
-  DeviceTransfer(super.keys, super.manifest, super.progress, {super.tailDelay});
+  DeviceTransfer(
+    super.keys,
+    super.manifest,
+    super.progress, {
+    super.onBlockCompleted,
+    super.tailDelay,
+  });
 
   Future<void> run({
     required Future<WebSocket> Function(int lane) connect,

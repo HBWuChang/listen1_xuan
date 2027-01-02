@@ -24,8 +24,8 @@ void main() {
     int lanes = 1,
     bool Function(int lane, int seq, WebSocket peer, Uint8List data)? intercept,
     void Function(int bytes)? onSaved,
-    void Function(int bytes, int index, int elapsedMs)? onSent,
-    void Function(int bytes, int index, int elapsedMs)? onReceived,
+    void Function(DeviceTransferProgress)? onSent,
+    void Function(DeviceTransferProgress)? onReceived,
     bool tamper = false,
     bool cancel = false,
   }) async {
@@ -120,7 +120,7 @@ void main() {
           source: source,
           directory: save,
           copyText: (_) async => fail('unexpected'),
-          progress: onSent ?? (_, _, _) {},
+          progress: onSent ?? (_) {},
           tailDelay: const Duration(milliseconds: 100),
         ),
         if (onSaved != null)
@@ -134,8 +134,8 @@ void main() {
             headers: const {},
             directory: save,
             copyText: copy ?? (_) async => fail('unexpected'),
-            progress: (bytes, index, elapsed) {
-              onReceived?.call(bytes, index, elapsed);
+            progress: (update) {
+              onReceived?.call(update);
               if (cancel) receiver.cancel();
             },
           ),
@@ -225,8 +225,10 @@ void main() {
     () async {
       final text = '中🙂文' * 220000;
       var copied = false;
+      final updates = <DeviceTransferProgress>[];
       await transfer(
         TransferSource.memory('text', 'text', utf8.encode(text)),
+        onReceived: updates.add,
         copy: (s) async {
           expect(s, text);
           await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -234,6 +236,8 @@ void main() {
         },
       );
       expect(copied, isTrue);
+      expect(updates.last.fraction, 1);
+      expect(updates.every((u) => u.ranges == null), isTrue);
     },
   );
 
@@ -264,23 +268,79 @@ void main() {
       expect(await File('${dir.path}/empty(1)').length(), 0);
     },
   );
+  test('both workers show a later file before a missing first block', () async {
+    final first = await File('${dir.path}/a').writeAsBytes(Uint8List(13));
+    final second = await File('${dir.path}/b').writeAsBytes([1, 2, 3]);
+    final sent = <DeviceTransferProgress>[];
+    final received = <DeviceTransferProgress>[];
+    var dropped = false;
+    final saved = await transfer(
+      await TransferSource.files([first.path, second.path]),
+      lanes: 2,
+      onSent: sent.add,
+      onReceived: received.add,
+      intercept: (lane, seq, peer, data) {
+        if (seq == 0 && !dropped) {
+          dropped = true;
+          return true;
+        }
+        if (seq == 1) peer.add(data);
+        return false;
+      },
+    );
+    expect(await File(saved.last).readAsBytes(), [1, 2, 3]);
+    for (final updates in [sent, received]) {
+      expect(updates.first.bytes, 3);
+      expect(updates.first.ranges, [(start: 13, endExclusive: 16)]);
+      expect(updates.last.bytes, 16);
+      expect(updates.last.ranges, [(start: 0, endExclusive: 16)]);
+    }
+  });
+
+  test('empty transfers finish without a zero-length range', () async {
+    final file = await File('${dir.path}/empty').create();
+    final sent = <DeviceTransferProgress>[];
+    final received = <DeviceTransferProgress>[];
+    await transfer(
+      await TransferSource.files([file.path]),
+      onSent: sent.add,
+      onReceived: received.add,
+    );
+    for (final updates in [sent, received]) {
+      expect(updates.single.fraction, 1);
+      expect(updates.single.ranges, isNull);
+    }
+  });
+
   test('workers throttle progress and deliver the final byte count', () async {
     final data = Uint8List(DeviceTransfer.chunk * 20 + 31);
-    final sent = <(int, int)>[];
-    final received = <(int, int)>[];
+    final sent = <DeviceTransferProgress>[];
+    final received = <DeviceTransferProgress>[];
     await transfer(
       TransferSource.memory('image', 'progress.png', data),
       lanes: 4,
-      onSent: (bytes, _, elapsed) => sent.add((bytes, elapsed)),
-      onReceived: (bytes, _, elapsed) => received.add((bytes, elapsed)),
+      onSent: sent.add,
+      onReceived: received.add,
     );
     for (final updates in [sent, received]) {
-      expect(updates.first.$1, DeviceTransfer.chunk);
-      expect(updates.last.$1, data.length);
+      expect(updates.first.bytes, DeviceTransfer.chunk);
+      expect(updates.last.bytes, data.length);
+      for (final update in updates) {
+        var covered = 0, previousEnd = -1;
+        for (final range in update.ranges!) {
+          expect(range.start, greaterThan(previousEnd));
+          covered += range.endExclusive - range.start;
+          previousEnd = range.endExclusive;
+        }
+        expect(covered, update.bytes);
+      }
       for (var i = 1; i < updates.length; i++) {
-        expect(updates[i].$1, greaterThan(updates[i - 1].$1));
+        expect(updates[i].bytes, greaterThan(updates[i - 1].bytes));
         if (i < updates.length - 1) {
-          expect(updates[i].$2 - updates[i - 1].$2, greaterThanOrEqualTo(100));
+          expect(
+            updates[i].elapsedMs - updates[i - 1].elapsedMs,
+            greaterThanOrEqualTo(100),
+          );
         }
       }
     }
@@ -290,7 +350,7 @@ void main() {
     final existing = File('${dir.path}/shared.png');
     final saved = await transfer(
       TransferSource.memory('image', 'shared.png', [1, 2]),
-      onReceived: (_, _, _) => existing.writeAsBytesSync([3, 4]),
+      onReceived: (_) => existing.writeAsBytesSync([3, 4]),
     );
     expect(await existing.readAsBytes(), [3, 4]);
     expect(saved, ['${dir.path}/shared(1).png']);
@@ -305,7 +365,7 @@ void main() {
         transfer(
           TransferSource.memory('image', 'cancelled.png', [1]),
           cancel: true,
-          onSent: (bytes, _, _) => sent.add(bytes),
+          onSent: (update) => sent.add(update.bytes),
         ),
         throwsA(isA<HttpException>()),
       );

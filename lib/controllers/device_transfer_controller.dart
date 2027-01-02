@@ -44,8 +44,7 @@ class _Job {
   final TransferSource? source;
   final VoidCallback? onSuccess;
   final message = '等待对方确认…'.obs;
-  final fraction = 0.0.obs;
-  double? get progress => fraction.value == 0 ? null : fraction.value;
+  final progress = Rxn<DeviceTransferProgress>();
   _Job(
     this.id,
     this.peer,
@@ -449,11 +448,12 @@ class DeviceTransferController extends GetxController {
         source: job.source,
         directory: getPasteFileDownloadDir,
         copyText: (text) => Clipboard.setData(ClipboardData(text: text)),
-        progress: (bytes, index, elapsedMs) {
-          final speed = (bytes * 1000 / (elapsedMs + 1)).round();
+        progress: (update) {
+          final DeviceTransferProgress(:bytes, :index) = update;
+          final speed = update.bytesPerSecond.round();
           job.message.value =
               '${index + 1}/${job.manifest.entries.length} · ${_size(bytes)} / ${_size(size)} · ${_size(speed)}/s';
-          job.fraction.value = size == 0 ? 1 : bytes / size;
+          job.progress.value = update;
         },
       );
       if (job != _job || transfer.cancelled) return;

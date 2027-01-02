@@ -1,6 +1,40 @@
 import 'package:flutter/material.dart';
+import 'package:xuan_downloader/xuan_downloader.dart';
 
+import '../services/device_transfer_worker.dart';
 import 'motor_progress_indicator_xuan.dart';
+import 'segmented_download_progress_indicator.dart';
+
+class TransferProgressBar extends StatelessWidget {
+  const TransferProgressBar({super.key, required this.progress});
+
+  final DeviceTransferProgress? progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final update = progress;
+    final ranges = update?.ranges;
+    if (update == null || ranges == null) {
+      return LinearProgressIndicator(value: update?.fraction);
+    }
+    return SegmentedDownloadProgressIndicator(
+      minHeight: 4,
+      progress: DownloadProgress(
+        update.bytes,
+        update.total,
+        update.bytesPerSecond,
+        ranges: [
+          for (final range in ranges)
+            DownloadRange(
+              range.start,
+              range.endExclusive,
+              range.endExclusive - range.start,
+            ),
+        ],
+      ),
+    );
+  }
+}
 
 class TransferProgressIcon extends StatelessWidget {
   const TransferProgressIcon({super.key, required this.value});

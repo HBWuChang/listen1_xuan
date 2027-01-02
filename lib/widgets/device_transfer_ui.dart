@@ -65,11 +65,11 @@ extension _TransferUI on DeviceTransferController {
 
   DraggableToastController _progress(_Job job) => draggableToastManager.show(
     inLockMode: true,
-    icon: Obx(() => TransferProgressIcon(value: job.progress)),
+    icon: Obx(() => TransferProgressIcon(value: job.progress.value?.fraction)),
     onDismiss: () => _cancel(job),
     builder: (_, state, c) =>
         TransferToastCard('${job.sending ? '发送至' : '接收自'} ${job.name}', [
-          Obx(() => LinearProgressIndicator(value: job.progress)),
+          Obx(() => TransferProgressBar(progress: job.progress.value)),
           const SizedBox(height: 6),
           Obx(() => TransferStatusText(job.message.value)),
           Align(
