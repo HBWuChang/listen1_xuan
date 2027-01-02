@@ -54,6 +54,22 @@ void main() {
     });
   }
 
+  testWidgets('Android publishes the first seek immediately and coalesces a release burst', (tester) async {
+    final player = _Player();
+    await player.seek(target);
+    expect(player.reported, [target]);
+    await player.seek(const Duration(milliseconds: 117818));
+    await player.seek(target);
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(player.reported, [target]);
+    await player.seek(minute);
+    expect(player.displayed.last, minute);
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(player.reported, [target, minute]);
+    player.tick(minute);
+    expect(player.reported, [target, minute, minute]);
+  });
+
   testWidgets('a newer backward seek supersedes the old error, timeout and position', (tester) async {
     final player = _Player();
     final first = Completer<void>();

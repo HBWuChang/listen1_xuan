@@ -27,12 +27,22 @@ class PlaybackProgress {
   Duration get position => _target ?? readPosition();
 
   Future<void> seek(Duration target, Future<void> Function(Duration) send) async {
+    final previous = _target;
     final request = ++_sequence;
     _timeout?.cancel();
     _target = target;
     _timeout = Timer(seekTimeout, () => _rollback(request));
     onPosition(target);
-    syncNow();
+    // Android 通知栏一次松手可能连续下发 A、B、A。首个位置立即发布，
+    // 同一帧内的后续请求只补发最终变化，播放器命令和页面更新不等待。
+    if (isAndroid && previous != null) {
+      _syncTimer ??= Timer(const Duration(milliseconds: 16), () {
+        _syncTimer = null;
+        if (_target != previous) publish();
+      });
+    } else {
+      syncNow();
+    }
     try {
       await send(target);
     } catch (_) {
