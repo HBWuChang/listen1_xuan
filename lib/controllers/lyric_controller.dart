@@ -323,8 +323,7 @@ class XLyricController extends GetxController {
 
   /// 跳转到指定时间
   void seekToTime(Duration time) {
-    final playController = Get.find<PlayController>();
-    playController.music_player.seek(time);
+    globalSeek(time);
   }
 
   /// 获取当前播放位置

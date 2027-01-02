@@ -4,6 +4,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart';
+import 'package:listen1_xuan/services/playback_progress.dart';
 import 'package:material_wave_slider/material_wave_slider.dart';
 
 Widget _slider({
@@ -152,6 +154,43 @@ void main() {
 
     await tester.pumpWidget(_slider(progress: 0));
     expect(_track, paintsNothing);
+  });
+
+  testWidgets('release holds the new position until the delayed player confirms it', (tester) async {
+    const start = Duration(minutes: 1);
+    const target = Duration(minutes: 2);
+    final shown = start.obs;
+    final progress = PlaybackProgress(
+      isAndroid: true,
+      readPosition: () => start,
+      onPosition: (position) => shown.value = position,
+      publish: () {},
+    );
+    await tester.pumpWidget(StreamBuilder<Duration>(
+      stream: shown.stream,
+      initialData: shown.value,
+      builder: (_, snapshot) => _slider(
+        paused: true,
+        progress: snapshot.data!.inMilliseconds / 240000,
+        onChanged: (value) {
+          progress.seek(Duration(milliseconds: (value * 240000).round()), (_) async {});
+        },
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(_track, paints..line(p2: const Offset(60, 15)));
+    final gesture = await tester.startGesture(tester.getTopLeft(_track) + const Offset(60, 15));
+    await gesture.moveBy(const Offset(60, 0));
+    await tester.pump();
+    await gesture.up();
+    await tester.pump();
+    expect(_track, paints..line(p2: const Offset(120, 15)));
+    progress.handlePosition(start);
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(_track, paints..line(p2: const Offset(120, 15)));
+    progress.handlePosition(target);
+    await tester.pump();
+    expect(_track, paints..line(p2: const Offset(120, 15)));
   });
 
   for (final flatten in [true, false]) {

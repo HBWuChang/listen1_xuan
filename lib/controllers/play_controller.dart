@@ -24,7 +24,7 @@ import 'package:listen1_xuan/services/app_logger.dart';
 import 'package:get/get.dart';
 import 'package:media_kit/media_kit.dart' hide Track;
 import 'package:smooth_sheets/smooth_sheets.dart';
-import 'package:rxdart/rxdart.dart' as rxdart;
+import '../services/playback_progress.dart';
 import '../global_settings_animations.dart';
 import '../models/MediaState.dart';
 import '../models/SongReplaceSettings.dart';
@@ -57,7 +57,43 @@ class PlayController extends GetxController {
   final RxBool isSongReplacingSource = true.obs;
   final logger = createAppLogger();
   final updatePosToAudioServiceNow = 0.obs;
-  final needUpdatePosToAudioService = 0.obs; // 新增：触发位置更新的流
+  late final _progress = PlaybackProgress(
+    isAndroid: isAndroid,
+    readPosition: () => music_player.state.position,
+    onPosition: _updatePosition,
+    publish: () => updatePosToAudioServiceNow.value++,
+  );
+
+  Duration get effectivePosition => _progress.position;
+  bool get seeking => _progress.seeking;
+
+  Future<void> seek(Duration position) async {
+    // 主动跳转优先于尚未等到 duration 的断点恢复。
+    toSeek = null;
+    final duration = music_player.state.duration;
+    final target = position.isNegative
+        ? Duration.zero
+        : duration > Duration.zero && position > duration
+            ? duration
+            : position;
+    try {
+      await _progress.seek(target, music_player.seek);
+    } catch (e, stackTrace) {
+      logger.e('播放跳转失败', error: e, stackTrace: stackTrace);
+    }
+  }
+
+  void _updatePosition(Duration position) {
+    mediaState.update((state) => state?.position = position);
+    // 未确认的跳转只供展示，不写入断点记录。
+    if (!seeking) positionInMilliseconds.value = position.inMilliseconds;
+    if (isWindows) {
+      final durationMs = mediaState.value.duration.inMilliseconds;
+      taskbarProgress.value =
+          (position.inMilliseconds / (durationMs == 0 ? 1 : durationMs) * 100).toInt();
+    }
+  }
+
   final _next_tracks = RxList<Track>([]);
   List<MediaControl> get androidControls => [
     if (isplaying.value) MediaControl.pause else MediaControl.play,
@@ -482,6 +518,7 @@ class PlayController extends GetxController {
         _endTrackSwitchWindow();
       }
       _syncIosSessionGuard();
+      _progress.syncNow();
     });
     interval(isplaying, (callback) {
       broadcastWs();
@@ -530,29 +567,12 @@ class PlayController extends GetxController {
       }
     });
 
-    // 监听 music_player.position 和 needUpdatePosToAudioService
-    // 当两个流都至少更新一次时，更新 updatePosToAudioServiceNow
-    rxdart.Rx.combineLatest3<Duration, Duration, int, void>(
-      music_player.stream.position,
-      music_player.stream.buffer,
-      needUpdatePosToAudioService.stream,
-      (position, buffer, needUpdate) => null,
-    ).listen((_) {
-      updatePosToAudioServiceNow.value++;
-      if (updatePosToAudioServiceNow.value > 2e9) {
-        updatePosToAudioServiceNow.value = 0;
-      }
-    });
-
     playButtonRotationCurve.value =
         settingsController.settings[SettingsController
             .playButtonRotationCurveKey] ??
         'easeInSine';
 
     /// 恢复上次播放位置
-    music_player.stream.position.listen((position) {
-      positionInMilliseconds.value = position.inMilliseconds;
-    });
     positionInMilliseconds.value =
         settingsController.settings[positionInMillisecondsKey] ?? 0;
 
@@ -583,20 +603,7 @@ class PlayController extends GetxController {
       );
     });
 
-    music_player.stream.position.listen((position) {
-      // 更新 mediaState 的 position
-      mediaState.update((state) {
-        state?.position = position;
-      });
-      if (isWindows) {
-        // 计算进度并更新到 PlayController 的响应式变量
-        final durationMs = mediaState.value.duration.inMilliseconds;
-        final progress =
-            (position.inMilliseconds / (durationMs == 0 ? 1 : durationMs) * 100)
-                .toInt();
-        taskbarProgress.value = progress;
-      }
-    });
+    music_player.stream.position.listen(_progress.handlePosition);
     music_player.stream.playing.listen((playing) {
       // 更新 mediaState 的 playing 状态
       mediaState.update((state) {
@@ -613,12 +620,14 @@ class PlayController extends GetxController {
       mediaState.update((state) {
         state?.buffer = buffer;
       });
+      _progress.scheduleSync();
     });
     music_player.stream.buffering.listen((buffering) {
       // 更新 mediaState 的 buffering 状态
       mediaState.update((state) {
         state?.buffering = buffering;
       });
+      if (isAndroid) _progress.syncNow();
     });
     if (isWindows) {
       interval(mediaState, (state) {
@@ -651,6 +660,7 @@ class PlayController extends GetxController {
 
   @override
   void onClose() {
+    _progress.reset();
     FlutterVolumeController.removeListener();
     music_player.dispose();
     super.onClose();
@@ -754,10 +764,12 @@ class PlayController extends GetxController {
           bootStraping.containsKey(track.id)) {
         // 若已在引导，但为点击播放，则更新当前播放id
         if (isByClick) {
+          _progress.reset();
           nowPlayingTrackRx.value = track;
         }
         return;
       }
+      _progress.reset();
       nowPlayingTrackRx.value = track;
       add_current_playing([track]);
       // Get.find<NowPlayingPageController>().scrollToCurrentTrack?.call();
@@ -781,7 +793,9 @@ class PlayController extends GetxController {
           .getLocalCacheOnlineCacheItem(track.id);
       // 有缓存，直接播放
       Media media = Media(tdir, httpHeaders: httpHeaders);
+      _progress.reset();
       await _loadMediaForPlayback(media, httpHeaders: httpHeaders);
+      if (isAndroid) _progress.syncNow();
       _loadedTrackId = track.id;
       currentPlayingOnlineCacheItem.value = cacheItem;
       if (!randommodetemplist.any((element) => element.id == track.id)) {
@@ -808,8 +822,9 @@ class PlayController extends GetxController {
           music_player.stream.duration
               .firstWhere((duration) => duration.inMilliseconds > 0)
               .then((duration) {
+                if (nowPlayingTrackId != track.id) return;
                 if (toSeek != null && toSeek! < duration.inMilliseconds) {
-                  music_player.seek(Duration(milliseconds: toSeek!));
+                  unawaited(seek(Duration(milliseconds: toSeek!)));
                 }
                 toSeek = null;
               });
@@ -1318,9 +1333,8 @@ class PlayController extends GetxController {
               )) {
             return;
           }
-          music_player.seek(
-            Duration(milliseconds: (continuePlay.ext?['pos'] as int?) ?? 0),
-          );
+          final position = (continuePlay.ext?['pos'] as int?) ?? 0;
+          unawaited(seek(Duration(milliseconds: position)));
         }
         return;
       }

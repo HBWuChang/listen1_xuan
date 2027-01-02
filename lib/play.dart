@@ -172,7 +172,7 @@ Future<void> onPlaybackCompleted({
               : await playsong(current_playing[0], start: start);
           break;
         }
-        await _playController.music_player.seek(Duration.zero);
+        await globalSeek(Duration.zero);
         if (start) {
           await _playController.activateAudioSession();
           await _playController.music_player.play();
@@ -546,46 +546,19 @@ Future<void> globalPause() async {
 
 Future<void> globalSeek(Duration? position, {double? process}) async {
   if (position == null && process != null) {
-    position = Duration(
-      milliseconds:
-          (process *
-                  (_playController
-                          .music_player
-                          .state
-                          .duration
-                          ?.inMilliseconds ??
-                      0))
-              .round(),
-    );
+    final duration = _playController.music_player.state.duration;
+    position = Duration(milliseconds: (process * duration.inMilliseconds).round());
   }
-  if (position == null) return;
-  _playController.music_player.seek(position);
-  if (_playController.needUpdatePosToAudioService.value > 10000) {
-    _playController.needUpdatePosToAudioService.value = 0;
-  } else {
-    _playController.needUpdatePosToAudioService.value++;
-  }
+  if (position != null) await _playController.seek(position);
 }
 
 Future<void> globalSeekToNext({
   Duration time = const Duration(seconds: 3),
-}) async {
-  var now_pos = _playController.music_player.state.position;
-  var next_pos = now_pos + time;
-  var max_pos = _playController.music_player.state.duration ?? now_pos;
-  if (next_pos > max_pos) {
-    next_pos = max_pos;
-  }
-  _playController.music_player.seek(next_pos);
-}
+}) => globalSeek(_playController.effectivePosition + time);
 
 Future<void> globalSeekToPrevious({
   Duration time = const Duration(seconds: 3),
-}) async {
-  var now_pos = _playController.music_player.state.position;
-  var next_pos = now_pos < time ? Duration.zero : now_pos - time;
-  _playController.music_player.seek(next_pos);
-}
+}) => globalSeek(_playController.effectivePosition - time);
 
 Future<void> globalVolumeUp({double step = 2}) async {
   var now_pos = _playController.currentVolume;
@@ -763,19 +736,13 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     // what state to display, here we set up our audio handler to broadcast all
     // playback state changes as they happen via playbackState...
 
-    // 使用 merge 替代 combineLatest2，任一流更新即立即发出
+    // 播放、跳转和进度校准都由 PlayController 统一触发。
     rxdart.Rx.merge([
-          _playController.music_player.stream.playing,
-          _playController.updatePosToAudioServiceNow.stream.cast<int>(),
+          _playController.updatePosToAudioServiceNow.stream,
           _stateSync,
         ])
-        .map((_) => _playController.music_player.state.playing)
-        .map(_transformEvent)
+        .map((_) => _transformEvent())
         .pipe(playbackState);
-    // _playController.music_player.stream.duration
-    //     .map(_transformEvent)
-    //     .pipe(playbackState);
-    // ... and also the current media item via mediaItem.
     // 占位曲目只给 Android/macOS 用：iOS 一旦发布占位元数据，
     // 控制中心会直接把“test”这种假卡片当成当前播放。
     if (!isIos) mediaItem.add(_item);
@@ -952,7 +919,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     return index < 0 ? null : index;
   }
 
-  PlaybackState _transformEvent(bool playing) {
+  PlaybackState _transformEvent() {
     if (_music_player.state.playing) _sessionIdle = false;
     // 换曲时 mpv 会先停后载，这里把短暂 paused 吞掉：
     // 一旦把 paused 上报给系统，MediaRemote 会把 Now Playing 归属让给其它应用
@@ -963,6 +930,7 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
     // 没有任何曲目时上报 idle：既不会激活会话，也会让已激活的会话被释放，
     // 避免控制中心出现点不动的占位卡片
     final noTrack = _playController.nowPlayingTrackRx.value == null;
+    final buffering = isAndroid && _music_player.state.playing && _music_player.state.buffering;
     return PlaybackState(
       controls: _playController.sortedAndroidControls,
       systemActions: const {
@@ -977,8 +945,14 @@ class AudioPlayerHandler extends BaseAudioHandler with SeekHandler {
           ? AudioProcessingState.idle
           : (_music_player.state.completed
                 ? AudioProcessingState.completed
-                : AudioProcessingState.ready),
-      updatePosition: _music_player.state.position,
+                : buffering
+                    ? AudioProcessingState.buffering
+                    : AudioProcessingState.ready),
+      updatePosition: _playController.effectivePosition,
+      // Android 在两次状态更新之间自行推算进度，跳转确认前固定在目标值。
+      speed: buffering || (isAndroid && _playController.seeking)
+          ? 0.0
+          : _music_player.state.rate,
       playing: playingForSystem,
       bufferedPosition: _music_player.state.buffer,
       queueIndex: _currentQueueIndex,
